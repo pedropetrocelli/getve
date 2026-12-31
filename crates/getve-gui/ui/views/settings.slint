@@ -1,0 +1,783 @@
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { SettingsData } from "../types.slint";
+import {
+    ActionButton,
+    DetailsToggleButton,
+    SectionCard,
+    TagChip,
+    ToggleSwitch,
+} from "../components/status_badge.slint";
+
+component InfoRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 12px;
+
+    Text {
+        width: 170px;
+        text: root.label;
+        color: Theme.text-muted;
+        font-size: Theme.font-small;
+        font-weight: 600;
+        vertical-alignment: top;
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.value;
+        color: Theme.text-primary;
+        font-size: Theme.font-small;
+        font-family: "monospace";
+        wrap: word-wrap;
+    }
+}
+
+component SettingsFieldLabel inherits Rectangle {
+    in property <string> label;
+    in property <string> tooltip: "";
+    in property <length> label-width: 210px;
+    callback hover-changed(bool, string, length, length, length);
+
+    width: root.label-width;
+    horizontal-stretch: 0;
+    height: Theme.input-height;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+
+        Text {
+            text: root.label;
+            color: ta.has-hover ? Theme.accent-soft-fg : Theme.text-primary;
+            font-size: Theme.font-small;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.tooltip != "": Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            background: ta.has-hover ? Theme.accent-soft-bg : Theme.bg-input;
+            border-width: 1px;
+            border-color: ta.has-hover ? Theme.accent : Theme.border-strong;
+
+            Text {
+                text: "?";
+                color: ta.has-hover ? Theme.accent-soft-fg : Theme.text-muted;
+                font-size: 10px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: default;
+        changed has-hover => {
+            if (root.tooltip != "") {
+                root.hover-changed(
+                    self.has-hover,
+                    root.tooltip,
+                    root.absolute-position.x,
+                    root.absolute-position.y,
+                    root.height,
+                );
+            }
+        }
+    }
+}
+
+export component SettingsView inherits Rectangle {
+    in-out property <SettingsData> settings;
+    in property <bool> busy: false;
+
+    // Collapsible display-only technical & filesystem path details (collapsed by default)
+    private property <bool> show-timer-details: false;
+    private property <bool> show-host-details: false;
+
+    // Floating hover tooltip overlay state (rendered above ScrollView)
+    private property <bool> active-tooltip-visible: false;
+    private property <string> active-tooltip-text: "";
+    private property <length> active-tooltip-x: 0px;
+    private property <length> active-tooltip-y: 0px;
+    private property <length> active-tooltip-anchor-h: 0px;
+
+    function handle-tooltip-hover(hovered: bool, text: string, abs-x: length, abs-y: length, h: length) {
+        if (hovered) {
+            root.active-tooltip-text = text;
+            root.active-tooltip-x = abs-x - root.absolute-position.x;
+            root.active-tooltip-y = abs-y - root.absolute-position.y;
+            root.active-tooltip-anchor-h = h;
+            root.active-tooltip-visible = true;
+        } else if (root.active-tooltip-text == text) {
+            root.active-tooltip-visible = false;
+        }
+    }
+
+    callback theme-changed(int);
+    callback sort-order-changed(int);
+    callback group-by-changed(int);
+    callback minimize-to-tray-toggled(bool);
+    callback start-at-login-toggled(bool);
+    callback save-interval-clicked(int);
+    callback refresh-status-clicked();
+    callback uninstall-timer-clicked();
+    callback test-notify-clicked();
+    callback auto-download-mode-changed(int);
+    callback auto-install-mode-changed(int);
+    callback save-catalog-url-clicked(string);
+    callback reset-catalog-url-clicked();
+    callback export-full-backup-clicked();
+    callback import-full-backup-clicked();
+
+    background: transparent;
+
+    settings-scroll := ScrollView {
+        width: parent.width;
+        height: parent.height;
+
+        VerticalLayout {
+            width: max(0px, settings-scroll.visible-width - 2px);
+            padding: Theme.space-page;
+            spacing: Theme.space-md;
+            alignment: start;
+
+            VerticalLayout {
+                spacing: 2px;
+
+                Text {
+                    text: "Settings";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: "Appearance, desktop behavior, and background update check preferences stored in settings.json.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-small;
+                }
+            }
+
+            // Card 1: Appearance
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Appearance";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        SettingsFieldLabel {
+                            label: "Theme";
+                            tooltip: "Follows your desktop color scheme by default (falls back to Dark when unavailable). Saved to settings.json.";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        ComboBox {
+                            width: 240px;
+                            height: Theme.input-height;
+                            y: (parent.height - self.height) / 2;
+                            model: ["System (Follow Desktop)", "Dark", "Light"];
+                            current-index: root.settings.theme-index;
+                            selected(value) => {
+                                root.settings.theme-index = self.current-index;
+                                root.theme-changed(self.current-index);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 2: Dashboard Sort & Group
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Dashboard";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        SettingsFieldLabel {
+                            label: "Sort Apps By";
+                            tooltip: "Controls ordering of tracked apps on the dashboard (saved to settings.json).";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        ComboBox {
+                            width: 240px;
+                            height: Theme.input-height;
+                            y: (parent.height - self.height) / 2;
+                            model: ["Alphabetical (A–Z)", "Recently Updated"];
+                            current-index: root.settings.sort-order-index;
+                            selected(value) => {
+                                root.settings.sort-order-index = self.current-index;
+                                root.sort-order-changed(self.current-index);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        SettingsFieldLabel {
+                            label: "Group Apps By";
+                            tooltip: "Optionally organize dashboard cards under section headers.";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        ComboBox {
+                            width: 240px;
+                            height: Theme.input-height;
+                            y: (parent.height - self.height) / 2;
+                            model: ["None", "Installed Status", "Source Type"];
+                            current-index: root.settings.group-by-index;
+                            selected(value) => {
+                                root.settings.group-by-index = self.current-index;
+                                root.group-by-changed(self.current-index);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 3: Desktop Behavior (System Tray & Autostart switches)
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: "Desktop Behavior";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-heading;
+                            font-weight: 600;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        if root.settings.minimize-to-tray: TagChip {
+                            label: root.settings.tray-available ? "Tray active" : "No tray host detected";
+                            accent: root.settings.tray-available;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        SettingsFieldLabel {
+                            label: "Keep running in the tray";
+                            tooltip: "When you close the window, keep GetVe in the system tray. Open or quit it from the tray icon.";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.settings.minimize-to-tray;
+                            enabled: !root.busy;
+                            toggled(val) => {
+                                root.settings.minimize-to-tray = val;
+                                root.minimize-to-tray-toggled(val);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        SettingsFieldLabel {
+                            label: "Start at login";
+                            tooltip: "Opens GetVe when you sign in. Launches minimized to the tray when \"Keep running in the tray\" is also enabled.";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked: root.settings.start-at-login;
+                            enabled: !root.busy;
+                            toggled(val) => {
+                                root.settings.start-at-login = val;
+                                root.start-at-login-toggled(val);
+                            }
+                        }
+                    }
+
+                    if root.settings.desktop-status-message != "": Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: root.settings.desktop-status-is-warning ? Theme.warning-bg : Theme.success-bg;
+                        border-width: 1px;
+                        border-color: root.settings.desktop-status-is-warning
+                            ? Theme.warning.with-alpha(0.42)
+                            : Theme.success.with-alpha(0.4);
+
+                        HorizontalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.settings.desktop-status-message;
+                                color: root.settings.desktop-status-is-warning ? Theme.warning : Theme.success;
+                                font-size: Theme.font-small;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 4: Background Update Checks (settings.json check_interval + systemd --user)
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: "Background Update Checks";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-heading;
+                            font-weight: 600;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        TagChip {
+                            label: root.settings.units-installed ? "Timer units installed" : "Units not installed";
+                            accent: root.settings.units-installed;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        SettingsFieldLabel {
+                            label: "Check Interval";
+                            tooltip: "Writes check_interval to settings.json and syncs getve-check.timer (never auto-installs root packages).";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        ComboBox {
+                            width: 240px;
+                            height: Theme.input-height;
+                            y: (parent.height - self.height) / 2;
+                            model: [
+                                "Manual (disabled)",
+                                "Every 1 hour",
+                                "Every 2 hours",
+                                "Every 3 hours",
+                                "Every 6 hours",
+                                "Every 12 hours",
+                                "Every 24 hours",
+                                "Every 48 hours",
+                                "Every 72 hours"
+                            ];
+                            current-index <=> root.settings.check-interval-index;
+                        }
+
+                        ActionButton {
+                            height: Theme.input-height;
+                            y: (parent.height - self.height) / 2;
+                            text: "Save & Apply";
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => {
+                                root.save-interval-clicked(root.settings.check-interval-index);
+                            }
+                        }
+                    }
+
+                    if root.settings.status-message != "": Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: root.settings.status-is-error ? Theme.warning-bg : Theme.success-bg;
+                        border-width: 1px;
+                        border-color: root.settings.status-is-error
+                            ? Theme.warning.with-alpha(0.4)
+                            : Theme.success.with-alpha(0.4);
+
+                        HorizontalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.settings.status-message;
+                                color: root.settings.status-is-error ? Theme.warning : Theme.success;
+                                font-size: Theme.font-small;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        DetailsToggleButton {
+                            expanded: root.show-timer-details;
+                            clicked => {
+                                root.show-timer-details = !root.show-timer-details;
+                            }
+                        }
+                    }
+
+                    if root.show-timer-details: VerticalLayout {
+                        spacing: 7px;
+
+                        InfoRow {
+                            label: "Service Unit";
+                            value: root.settings.service-path;
+                        }
+                        InfoRow {
+                            label: "Timer Unit";
+                            value: root.settings.timer-path;
+                        }
+                        InfoRow {
+                            label: "ExecStart";
+                            value: root.settings.exec-start != "" ? root.settings.exec-start : "(not installed)";
+                        }
+                        InfoRow {
+                            label: "systemctl --user";
+                            value: root.settings.systemctl-available ? "available" : "unavailable";
+                        }
+                        InfoRow {
+                            label: "Enabled / Active";
+                            value: root.settings.enabled-state + " / " + root.settings.active-state;
+                        }
+                        InfoRow {
+                            label: "Next Trigger";
+                            value: root.settings.next-trigger;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        ActionButton {
+                            text: "Refresh Status";
+                            compact: true;
+                            enabled: !root.busy;
+                            clicked => { root.refresh-status-clicked(); }
+                        }
+
+                        ActionButton {
+                            text: "Run Check & Notify Now";
+                            compact: true;
+                            enabled: !root.busy;
+                            clicked => { root.test-notify-clicked(); }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        ActionButton {
+                            text: "Uninstall Timer Units";
+                            danger: true;
+                            compact: true;
+                            enabled: !root.busy && root.settings.units-installed;
+                            clicked => { root.uninstall-timer-clicked(); }
+                        }
+                    }
+                }
+            }
+
+            // Card 5: Update Automation (Phase 8 — never silently installs root packages)
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 14px;
+
+                    Text {
+                        text: "Update Automation";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        SettingsFieldLabel {
+                            label: "Auto-Download Updates";
+                            tooltip: "Automatically download verified updates when detected.";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        ComboBox {
+                            width: 240px;
+                            height: Theme.input-height;
+                            y: (parent.height - self.height) / 2;
+                            model: ["None", "Flagged Only", "All"];
+                            current-index: root.settings.auto-download-mode-index;
+                            enabled: !root.busy;
+                            selected(value) => {
+                                root.settings.auto-download-mode-index = self.current-index;
+                                root.auto-download-mode-changed(self.current-index);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+                        opacity: root.settings.auto-download-mode-index == 0 ? 0.48 : 1.0;
+
+                        SettingsFieldLabel {
+                            label: "Auto-Install Updates";
+                            tooltip: "Non-admin formats (AppImage, tarball, user Flatpak) install without root. Elevated packages (.rpm, .deb, .pkg.tar.zst) always require your explicit confirmation and password.";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        ComboBox {
+                            width: 240px;
+                            height: Theme.input-height;
+                            y: (parent.height - self.height) / 2;
+                            model: ["None", "Non-Admin Only", "All (prompts for password)"];
+                            current-index: root.settings.auto-download-mode-index == 0 ? 0 : root.settings.auto-install-mode-index;
+                            enabled: !root.busy && root.settings.auto-download-mode-index != 0;
+                            selected(value) => {
+                                root.settings.auto-install-mode-index = self.current-index;
+                                root.auto-install-mode-changed(self.current-index);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 6: Community Recipe Catalog (strictly on-demand)
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Community Recipe Catalog";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        SettingsFieldLabel {
+                            label: "Recipe Catalog Index URL";
+                            tooltip: "HTTPS URL to a static GetVe index.json. Never fetched automatically — only when you click From Repo or Refresh. Leave blank to disable.";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            height: Theme.input-height;
+                            placeholder-text: "https://.../index.json (leave blank to disable)";
+                            text <=> root.settings.recipe-catalog-url;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        ActionButton {
+                            text: "Save Catalog URL";
+                            primary: true;
+                            compact: true;
+                            enabled: !root.busy;
+                            clicked => {
+                                root.save-catalog-url-clicked(root.settings.recipe-catalog-url);
+                            }
+                        }
+
+                        ActionButton {
+                            text: "Reset to Default";
+                            compact: true;
+                            enabled: !root.busy;
+                            clicked => {
+                                root.reset-catalog-url-clicked();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 7: Backup & Migration (Phase 9 — keep description visible inline)
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Backup & Migration";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: "Export or restore all GetVe settings, tracked applications, and local per-app preferences (auto-download, skipped versions, held updates) in one JSON file. Missing download directories are safely sanitized on import and root installs are never triggered.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        ActionButton {
+                            text: "Export Full Backup";
+                            primary: true;
+                            compact: true;
+                            enabled: !root.busy;
+                            clicked => {
+                                root.export-full-backup-clicked();
+                            }
+                        }
+
+                        ActionButton {
+                            text: "Import Full Backup";
+                            compact: true;
+                            enabled: !root.busy;
+                            clicked => {
+                                root.import-full-backup-clicked();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 8: Host Environment & Storage (collapsed by default)
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: "Host Environment & Storage";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-heading;
+                            font-weight: 600;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        DetailsToggleButton {
+                            expanded: root.show-host-details;
+                            clicked => {
+                                root.show-host-details = !root.show-host-details;
+                            }
+                        }
+                    }
+
+                    if root.show-host-details: VerticalLayout {
+                        spacing: 8px;
+
+                        InfoRow {
+                            label: "Detected Host";
+                            value: root.settings.distro-name;
+                        }
+                        InfoRow {
+                            label: "Package Managers";
+                            value: root.settings.package-managers-summary;
+                        }
+                        InfoRow {
+                            label: "pkexec Elevation";
+                            value: root.settings.pkexec-status;
+                        }
+                        InfoRow {
+                            label: "Config Directory";
+                            value: root.settings.config-dir;
+                        }
+                        InfoRow {
+                            label: "Settings File";
+                            value: root.settings.settings-path;
+                        }
+                        InfoRow {
+                            label: "Data Directory";
+                            value: root.settings.data-dir;
+                        }
+                        InfoRow {
+                            label: "Cache / Downloads";
+                            value: root.settings.cache-dir;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Floating hover tooltip overlay (never clipped by cards or ScrollView)
+    if root.active-tooltip-visible && root.active-tooltip-text != "": Rectangle {
+        width: min(360px, max(200px, root.width - 48px));
+        height: tooltip-body.preferred-height;
+        x: clamp(root.active-tooltip-x, 16px, max(16px, root.width - self.width - 16px));
+        y: (root.active-tooltip-y + root.active-tooltip-anchor-h + 6px + tooltip-body.preferred-height > root.height - 16px)
+            ? max(16px, root.active-tooltip-y - tooltip-body.preferred-height - 6px)
+            : (root.active-tooltip-y + root.active-tooltip-anchor-h + 6px);
+        border-radius: Theme.radius-md;
+        background: Theme.bg-elevated;
+        border-width: 1px;
+        border-color: Theme.accent.with-alpha(0.6);
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #0000004d;
+
+        tooltip-body := HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 9px;
+            padding-bottom: 9px;
+
+            Text {
+                text: root.active-tooltip-text;
+                color: Theme.text-primary;
+                font-size: Theme.font-small;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

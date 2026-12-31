@@ -1,0 +1,544 @@
+import { Theme } from "theme.slint";
+import {
+    AppFormData,
+    AppRowData,
+    CatalogRecipeRowData,
+    ImportPreviewItem,
+    InstallModalData,
+    SettingsData,
+    TestPreviewData,
+} from "types.slint";
+import { DashboardView } from "views/dashboard.slint";
+import { AppFormView } from "views/app_form.slint";
+import { SettingsView } from "views/settings.slint";
+import { AboutView } from "views/about.slint";
+import { InstallModal } from "views/install_modal.slint";
+import { ExportModal, ImportModal, RemoveModal } from "views/import_export_modal.slint";
+import { ReleaseNotesModal } from "views/release_notes_modal.slint";
+import { RepoCatalogModal } from "views/repo_catalog_modal.slint";
+
+export { Theme }
+
+component NavTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 34px;
+    border-radius: Theme.radius-md;
+    background: active ? Theme.accent-soft-bg : (ta.has-hover ? Theme.bg-hover : transparent);
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.accent-soft-fg : Theme.text-secondary;
+            font-size: Theme.font-body;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "GetVe";
+    icon: @image-url("../../../packaging/desktop/getve.svg");
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 900px;
+    min-height: 620px;
+    background: Theme.bg-canvas;
+
+    // Expose theme application function callable from Rust
+    public function apply-theme-mode(mode: int) {
+        Theme.set-mode(mode);
+    }
+
+    // View state: 0 = Dashboard, 1 = Add/Edit App Form (full-page), 2 = Settings, 3 = About
+    in-out property <int> active-view: 0;
+    in-out property <bool> busy: false;
+    in-out property <string> host-summary: "";
+    in-out property <string> app-version: "";
+
+    // Toast / status banner
+    in-out property <string> toast-message: "";
+    in-out property <bool> toast-is-error: false;
+
+    // Dashboard state
+    in-out property <[AppRowData]> app-rows: [];
+    in-out property <int> total-app-count: 0;
+    in-out property <string> search-query: "";
+    in-out property <int> status-filter: 0;
+
+    // Add/Edit full-page form state
+    in-out property <AppFormData> app-form;
+    in-out property <TestPreviewData> test-preview;
+    in-out property <string> form-error: "";
+    in-out property <bool> form-saving: false;
+
+    // Settings state
+    in-out property <SettingsData> settings-data;
+
+    // Modals
+    in-out property <InstallModalData> install-modal;
+
+    in-out property <bool> import-modal-visible: false;
+    in-out property <string> import-json-text: "";
+    in-out property <bool> import-overwrite: false;
+    in-out property <[ImportPreviewItem]> import-preview-items: [];
+    in-out property <string> import-validation-error: "";
+    in-out property <bool> import-busy: false;
+
+    in-out property <bool> export-modal-visible: false;
+    in-out property <string> export-modal-title: "Export JSON Configuration";
+    in-out property <string> export-json-text: "";
+    in-out property <string> export-suggested-filename: "getve-apps.json";
+    in-out property <bool> export-portable: true;
+    in-out property <bool> export-busy: false;
+
+    in-out property <bool> remove-modal-visible: false;
+    in-out property <string> remove-app-id: "";
+    in-out property <string> remove-app-name: "";
+    in-out property <bool> remove-purge-state: false;
+
+    in-out property <bool> release-notes-modal-visible: false;
+    in-out property <string> release-notes-app-name: "";
+    in-out property <string> release-notes-version: "";
+    in-out property <string> release-notes-body: "";
+
+    in-out property <bool> repo-catalog-visible: false;
+    in-out property <string> repo-catalog-url: "";
+    in-out property <string> repo-catalog-generated-at: "";
+    in-out property <int> repo-catalog-total-count: 0;
+    in-out property <bool> repo-catalog-loading: false;
+    in-out property <bool> repo-catalog-importing: false;
+    in-out property <bool> repo-catalog-disabled: false;
+    in-out property <string> repo-catalog-error: "";
+    in-out property <string> repo-catalog-search-query: "";
+    in-out property <int> repo-catalog-format-filter: 0;
+    in-out property <bool> repo-catalog-installable-only: false;
+    in-out property <bool> repo-catalog-overwrite: false;
+    in-out property <[CatalogRecipeRowData]> repo-catalog-rows: [];
+    in-out property <int> repo-catalog-selected-count: 0;
+
+    // Callbacks wired in controller.rs
+    callback filter-changed(string, int);
+    callback check-all-clicked();
+    callback check-app-clicked(string);
+    callback download-app-clicked(string);
+    callback request-install-clicked(string);
+    callback open-release-notes-clicked(string);
+    callback skip-app-version-clicked(string);
+    callback toggle-hold-app-clicked(string, bool);
+    callback rollback-app-clicked(string);
+    callback open-add-form-clicked();
+    callback open-edit-form-clicked(string);
+    callback cancel-form-clicked();
+    callback test-extraction-clicked();
+    callback save-form-clicked();
+    callback pick-download-dir-clicked();
+    callback asset-preset-selected(int);
+    callback asset-regex-edited(string);
+
+    callback cancel-install-modal-clicked();
+    callback confirm-install-modal-clicked();
+
+    callback open-import-modal-clicked();
+    callback browse-import-file-clicked();
+    callback validate-import-clicked(string);
+    callback confirm-import-clicked(string, bool);
+
+    callback open-export-all-clicked();
+    callback open-export-single-clicked(string);
+    callback export-portable-toggled(bool);
+    callback save-export-file-clicked(string, string);
+
+    callback request-remove-clicked(string);
+    callback confirm-remove-clicked(string, bool);
+
+    callback open-settings-clicked();
+    callback theme-changed(int);
+    callback sort-order-changed(int);
+    callback group-by-changed(int);
+    callback minimize-to-tray-toggled(bool);
+    callback start-at-login-toggled(bool);
+    callback save-check-interval-clicked(int);
+    callback refresh-timer-status-clicked();
+    callback uninstall-timer-clicked();
+    callback run-check-notify-clicked();
+    callback auto-download-mode-changed(int);
+    callback auto-install-mode-changed(int);
+    callback save-catalog-url-clicked(string);
+    callback reset-catalog-url-clicked();
+    callback export-full-backup-clicked();
+    callback import-full-backup-clicked();
+    callback open-external-url(string);
+
+    callback open-repo-catalog-clicked();
+    callback refresh-repo-catalog-clicked();
+    callback repo-catalog-open-settings-clicked();
+    callback repo-catalog-filter-changed(string, int, bool);
+    callback repo-catalog-toggle-select(string);
+    callback repo-catalog-import-clicked(bool);
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Top navigation header (56px, bg-surface, 1px bottom border)
+        Rectangle {
+            height: 56px;
+            background: Theme.bg-surface;
+
+            VerticalLayout {
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 12px;
+
+                    // Clickable brand logo + wordmark (returns to Apps)
+                    Rectangle {
+                        height: 36px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: Theme.radius-md;
+                        background: brand-ta.has-hover ? Theme.bg-hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            alignment: start;
+
+                            Image {
+                                width: 28px;
+                                height: 28px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("../../../packaging/desktop/getve.svg");
+                                image-fit: contain;
+                            }
+
+                            Text {
+                                text: "GetVe";
+                                color: Theme.text-primary;
+                                font-size: 16px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        brand-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if (root.active-view == 1) {
+                                    root.cancel-form-clicked();
+                                } else {
+                                    root.active-view = 0;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 1px;
+                        height: 22px;
+                        y: (parent.height - self.height) / 2;
+                        background: Theme.border-subtle;
+                    }
+
+                    NavTab {
+                        label: "Apps";
+                        active: root.active-view == 0 || root.active-view == 1;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            if (root.active-view == 1) {
+                                root.cancel-form-clicked();
+                            } else {
+                                root.active-view = 0;
+                            }
+                        }
+                    }
+
+                    NavTab {
+                        label: "Settings";
+                        active: root.active-view == 2;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.active-view = 2;
+                            root.open-settings-clicked();
+                        }
+                    }
+
+                    NavTab {
+                        label: "About";
+                        active: root.active-view == 3;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.active-view = 3;
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    if root.busy: Text {
+                        text: "Working…";
+                        color: Theme.accent-soft-fg;
+                        font-size: Theme.font-small;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    if root.host-summary != "": Rectangle {
+                        height: 26px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: Theme.radius-pill;
+                        background: Theme.bg-input;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 11px;
+                            alignment: center;
+
+                            Text {
+                                text: root.host-summary;
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-small;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+            }
+        }
+
+        // Main view area
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-canvas;
+
+            if root.active-view == 0: DashboardView {
+                width: parent.width;
+                height: parent.height;
+                rows: root.app-rows;
+                total-app-count: root.total-app-count;
+                busy: root.busy;
+                search-query <=> root.search-query;
+                status-filter <=> root.status-filter;
+
+                filter-changed(q, f) => { root.filter-changed(q, f); }
+                check-all-clicked => { root.check-all-clicked(); }
+                add-app-clicked => { root.open-add-form-clicked(); }
+                add-from-repo-clicked => { root.open-repo-catalog-clicked(); }
+                import-clicked => { root.open-import-modal-clicked(); }
+                export-all-clicked => { root.open-export-all-clicked(); }
+                check-app-clicked(id) => { root.check-app-clicked(id); }
+                download-app-clicked(id) => { root.download-app-clicked(id); }
+                install-app-clicked(id) => { root.request-install-clicked(id); }
+                notes-app-clicked(id) => { root.open-release-notes-clicked(id); }
+                skip-app-clicked(id) => { root.skip-app-version-clicked(id); }
+                toggle-hold-app-clicked(id, held) => { root.toggle-hold-app-clicked(id, held); }
+                rollback-app-clicked(id) => { root.rollback-app-clicked(id); }
+                edit-app-clicked(id) => { root.open-edit-form-clicked(id); }
+                export-app-clicked(id) => { root.open-export-single-clicked(id); }
+                remove-app-clicked(id) => { root.request-remove-clicked(id); }
+            }
+
+            if root.active-view == 1: AppFormView {
+                width: parent.width;
+                height: parent.height;
+                form <=> root.app-form;
+                preview: root.test-preview;
+                form-error <=> root.form-error;
+                saving: root.form-saving;
+
+                cancel-clicked => { root.cancel-form-clicked(); }
+                test-extraction-clicked => { root.test-extraction-clicked(); }
+                save-clicked => { root.save-form-clicked(); }
+                pick-download-dir-clicked => { root.pick-download-dir-clicked(); }
+                asset-preset-selected(idx) => { root.asset-preset-selected(idx); }
+                asset-regex-edited(text) => { root.asset-regex-edited(text); }
+            }
+
+            if root.active-view == 2: SettingsView {
+                width: parent.width;
+                height: parent.height;
+                settings <=> root.settings-data;
+                busy: root.busy;
+
+                theme-changed(idx) => { root.theme-changed(idx); }
+                sort-order-changed(idx) => { root.sort-order-changed(idx); }
+                group-by-changed(idx) => { root.group-by-changed(idx); }
+                minimize-to-tray-toggled(enabled) => { root.minimize-to-tray-toggled(enabled); }
+                start-at-login-toggled(enabled) => { root.start-at-login-toggled(enabled); }
+                save-interval-clicked(idx) => { root.save-check-interval-clicked(idx); }
+                refresh-status-clicked => { root.refresh-timer-status-clicked(); }
+                uninstall-timer-clicked => { root.uninstall-timer-clicked(); }
+                test-notify-clicked => { root.run-check-notify-clicked(); }
+                auto-download-mode-changed(idx) => { root.auto-download-mode-changed(idx); }
+                auto-install-mode-changed(idx) => { root.auto-install-mode-changed(idx); }
+                save-catalog-url-clicked(url) => { root.save-catalog-url-clicked(url); }
+                reset-catalog-url-clicked => { root.reset-catalog-url-clicked(); }
+                export-full-backup-clicked => { root.export-full-backup-clicked(); }
+                import-full-backup-clicked => { root.import-full-backup-clicked(); }
+            }
+
+            if root.active-view == 3: AboutView {
+                width: parent.width;
+                height: parent.height;
+                app-version: root.app-version;
+                open-external-url(url) => { root.open-external-url(url); }
+            }
+        }
+
+        // Dismissible bottom toast / status bar
+        if root.toast-message != "": Rectangle {
+            background: root.toast-is-error ? Theme.danger-bg : Theme.accent-soft-bg;
+
+            VerticalLayout {
+                Rectangle {
+                    height: 1px;
+                    background: root.toast-is-error
+                        ? Theme.danger.with-alpha(0.4)
+                        : Theme.accent-soft-fg.with-alpha(0.35);
+                }
+
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.toast-message;
+                        color: root.toast-is-error ? Theme.danger : Theme.text-primary;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: 68px;
+                        height: 24px;
+                        border-radius: Theme.radius-sm;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        background: Theme.bg-surface;
+
+                        Text {
+                            text: "Dismiss";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-caption;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toast-message = ""; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Modal overlays
+    if root.install-modal.visible: InstallModal {
+        width: parent.width;
+        height: parent.height;
+        data: root.install-modal;
+        cancel-clicked => { root.cancel-install-modal-clicked(); }
+        confirm-clicked => { root.confirm-install-modal-clicked(); }
+    }
+
+    if root.import-modal-visible: ImportModal {
+        width: parent.width;
+        height: parent.height;
+        json-text <=> root.import-json-text;
+        overwrite <=> root.import-overwrite;
+        preview-items: root.import-preview-items;
+        validation-error: root.import-validation-error;
+        busy: root.import-busy;
+
+        browse-file-clicked => { root.browse-import-file-clicked(); }
+        validate-clicked(raw) => { root.validate-import-clicked(raw); }
+        cancel-clicked => { root.import-modal-visible = false; }
+        import-clicked(raw, ow) => { root.confirm-import-clicked(raw, ow); }
+    }
+
+    if root.export-modal-visible: ExportModal {
+        width: parent.width;
+        height: parent.height;
+        title: root.export-modal-title;
+        json-text: root.export-json-text;
+        suggested-filename: root.export-suggested-filename;
+        portable <=> root.export-portable;
+        busy: root.export-busy;
+
+        portable-toggled(p) => { root.export-portable-toggled(p); }
+        save-file-clicked(name, raw) => { root.save-export-file-clicked(name, raw); }
+        close-clicked => { root.export-modal-visible = false; }
+    }
+
+    if root.remove-modal-visible: RemoveModal {
+        width: parent.width;
+        height: parent.height;
+        app-id: root.remove-app-id;
+        app-name: root.remove-app-name;
+        purge-state <=> root.remove-purge-state;
+
+        cancel-clicked => { root.remove-modal-visible = false; }
+        confirm-clicked(id, purge) => { root.confirm-remove-clicked(id, purge); }
+    }
+
+    if root.release-notes-modal-visible: ReleaseNotesModal {
+        width: parent.width;
+        height: parent.height;
+        app-name: root.release-notes-app-name;
+        version: root.release-notes-version;
+        notes: root.release-notes-body;
+
+        close-clicked => { root.release-notes-modal-visible = false; }
+    }
+
+    if root.repo-catalog-visible: RepoCatalogModal {
+        width: parent.width;
+        height: parent.height;
+        catalog-url: root.repo-catalog-url;
+        generated-at: root.repo-catalog-generated-at;
+        total-count: root.repo-catalog-total-count;
+        loading: root.repo-catalog-loading;
+        importing: root.repo-catalog-importing;
+        catalog-disabled: root.repo-catalog-disabled;
+        error-message: root.repo-catalog-error;
+        search-query <=> root.repo-catalog-search-query;
+        format-filter-index <=> root.repo-catalog-format-filter;
+        installable-only <=> root.repo-catalog-installable-only;
+        overwrite <=> root.repo-catalog-overwrite;
+        rows: root.repo-catalog-rows;
+        selected-count: root.repo-catalog-selected-count;
+
+        refresh-clicked => { root.refresh-repo-catalog-clicked(); }
+        open-settings-clicked => { root.repo-catalog-open-settings-clicked(); }
+        filter-changed(q, fmt, inst) => { root.repo-catalog-filter-changed(q, fmt, inst); }
+        toggle-select-clicked(id) => { root.repo-catalog-toggle-select(id); }
+        cancel-clicked => { root.repo-catalog-visible = false; }
+        import-selected-clicked(ow) => { root.repo-catalog-import-clicked(ow); }
+    }
+}

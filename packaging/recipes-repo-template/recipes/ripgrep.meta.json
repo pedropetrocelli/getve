@@ -1,0 +1,6 @@
+{
+  "description": "Line-oriented recursive search tool that respects gitignore rules (static x86_64 musl tarball).",
+  "category": "CLI",
+  "tags": ["search", "grep", "rust", "tarball"],
+  "homepage": "https://github.com/BurntSushi/ripgrep"
+}

@@ -1,0 +1,529 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppRowData } from "../types.slint";
+import { ActionButton, FilterChip, SectionCard, StatusBadge, TagChip } from "../components/status_badge.slint";
+
+component AppRowCard inherits SectionCard {
+    in property <AppRowData> item;
+    in property <bool> busy: false;
+
+    callback check-clicked(string);
+    callback download-clicked(string);
+    callback install-clicked(string);
+    callback notes-clicked(string);
+    callback skip-clicked(string);
+    callback toggle-hold-clicked(string, bool);
+    callback rollback-clicked(string);
+    callback edit-clicked(string);
+    callback export-clicked(string);
+    callback remove-clicked(string);
+
+    VerticalLayout {
+        padding: Theme.space-lg;
+        spacing: Theme.space-md;
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            // Resolved app icon or obsidian/emerald-tinted monogram badge
+            Rectangle {
+                width: 38px;
+                height: 38px;
+                y: (parent.height - self.height) / 2;
+                border-radius: Theme.radius-icon;
+                background: root.item.has-icon ? transparent : Theme.accent-soft-bg;
+                border-width: root.item.has-icon ? 0px : 1px;
+                border-color: Theme.accent-soft-fg.with-alpha(0.32);
+
+                if root.item.has-icon: Image {
+                    width: 30px;
+                    height: 30px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: root.item.icon;
+                    image-fit: contain;
+                }
+
+                if !root.item.has-icon: Text {
+                    text: root.item.monogram;
+                    color: Theme.accent-soft-fg;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Left info block
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: root.item.name;
+                        color: Theme.text-primary;
+                        font-size: Theme.font-body;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    StatusBadge {
+                        status-key: root.item.status-key;
+                        label: root.item.status-label;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    TagChip {
+                        label: root.item.id;
+                    }
+
+                    TagChip {
+                        label: root.item.source-type-label;
+                    }
+
+                    TagChip {
+                        label: root.item.format-label;
+                        accent: true;
+                    }
+
+                    TagChip {
+                        label: root.item.capability-label;
+                    }
+
+                    if root.item.auto-download: TagChip {
+                        label: "Auto";
+                        accent: true;
+                    }
+
+                    if root.item.skipped-version != "" && root.item.skipped-version == root.item.latest-version: TagChip {
+                        label: "Skipped " + root.item.skipped-version;
+                    }
+                }
+            }
+
+            // Middle version readout
+            VerticalLayout {
+                width: 200px;
+                alignment: center;
+                spacing: 2px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+
+                    Text {
+                        text: root.item.installed-version != "" ? root.item.installed-version : "—";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-small;
+                        font-family: "monospace";
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: "→";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-small;
+                    }
+
+                    Text {
+                        text: root.item.latest-version != "" ? root.item.latest-version : "—";
+                        color: root.item.has-update ? Theme.status-update-fg : Theme.text-primary;
+                        font-size: Theme.font-small;
+                        font-weight: 600;
+                        font-family: "monospace";
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    text: "Installed → Latest";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-caption;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+
+        // Inline error message when present
+        if root.item.last-error != "": Rectangle {
+            border-radius: Theme.radius-sm;
+            background: Theme.danger-bg;
+            border-width: 1px;
+            border-color: Theme.danger.with-alpha(0.35);
+
+            HorizontalLayout {
+                padding: 8px;
+                Text {
+                    text: root.item.last-error;
+                    color: Theme.danger;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Action row
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            // Strict Track vs. Install decoupling: only show Install/Update when host supports it
+            if root.item.can-install: ActionButton {
+                text: root.item.has-update
+                    ? (root.item.requires-elevation ? "Update (Root)" : "Update")
+                    : (root.item.requires-elevation ? "Install (Root)" : "Install");
+                primary: true;
+                compact: true;
+                enabled: !root.busy;
+                clicked => { root.install-clicked(root.item.id); }
+            }
+
+            ActionButton {
+                text: "Download";
+                primary: !root.item.can-install;
+                compact: true;
+                enabled: !root.busy;
+                clicked => { root.download-clicked(root.item.id); }
+            }
+
+            ActionButton {
+                text: "Check";
+                compact: true;
+                enabled: !root.busy && !root.item.hold-updates;
+                clicked => { root.check-clicked(root.item.id); }
+            }
+
+            if root.item.has-release-notes: ActionButton {
+                text: "Notes";
+                compact: true;
+                clicked => { root.notes-clicked(root.item.id); }
+            }
+
+            if root.item.has-update: ActionButton {
+                text: "Skip";
+                compact: true;
+                enabled: !root.busy;
+                clicked => { root.skip-clicked(root.item.id); }
+            }
+
+            ActionButton {
+                text: root.item.hold-updates ? "Resume" : "Pause";
+                compact: true;
+                enabled: !root.busy;
+                clicked => { root.toggle-hold-clicked(root.item.id, !root.item.hold-updates); }
+            }
+
+            if root.item.has-restore-point: ActionButton {
+                text: "Rollback";
+                compact: true;
+                enabled: !root.busy;
+                clicked => { root.rollback-clicked(root.item.id); }
+            }
+
+            ActionButton {
+                text: "Edit";
+                compact: true;
+                enabled: !root.busy;
+                clicked => { root.edit-clicked(root.item.id); }
+            }
+
+            ActionButton {
+                text: "Export";
+                compact: true;
+                clicked => { root.export-clicked(root.item.id); }
+            }
+
+            ActionButton {
+                text: "Remove";
+                danger: true;
+                compact: true;
+                enabled: !root.busy;
+                clicked => { root.remove-clicked(root.item.id); }
+            }
+        }
+    }
+}
+
+export component DashboardView inherits VerticalLayout {
+    in property <[AppRowData]> rows: [];
+    in property <int> total-app-count: 0;
+    in property <bool> busy: false;
+    in-out property <string> search-query: "";
+    // 0 = All, 1 = Updates, 2 = Download Only, 3 = Errors
+    in-out property <int> status-filter: 0;
+
+    callback filter-changed(string, int);
+    callback check-all-clicked();
+    callback add-app-clicked();
+    callback add-from-repo-clicked();
+    callback import-clicked();
+    callback export-all-clicked();
+    callback check-app-clicked(string);
+    callback download-app-clicked(string);
+    callback install-app-clicked(string);
+    callback notes-app-clicked(string);
+    callback skip-app-clicked(string);
+    callback toggle-hold-app-clicked(string, bool);
+    callback rollback-app-clicked(string);
+    callback edit-app-clicked(string);
+    callback export-app-clicked(string);
+    callback remove-app-clicked(string);
+
+    padding: Theme.space-page;
+    spacing: Theme.space-md;
+
+    // Toolbar row
+    HorizontalLayout {
+        spacing: 10px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+
+            Text {
+                text: "Tracked Applications";
+                color: Theme.text-primary;
+                font-size: Theme.font-title;
+                font-weight: 700;
+            }
+
+            Text {
+                text: root.total-app-count == 0
+                    ? "Add declarative sources to monitor and verify updates directly from upstream."
+                    : root.rows.length + " of " + root.total-app-count + " tracked app(s) shown";
+                color: Theme.text-secondary;
+                font-size: Theme.font-small;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            ActionButton {
+                text: "Check All";
+                enabled: !root.busy && root.total-app-count > 0;
+                clicked => { root.check-all-clicked(); }
+            }
+
+            ActionButton {
+                text: "From Repo";
+                enabled: !root.busy;
+                clicked => { root.add-from-repo-clicked(); }
+            }
+
+            ActionButton {
+                text: "Import";
+                enabled: !root.busy;
+                clicked => { root.import-clicked(); }
+            }
+
+            ActionButton {
+                text: "Export";
+                enabled: root.total-app-count > 0;
+                clicked => { root.export-all-clicked(); }
+            }
+
+            ActionButton {
+                text: "Add New";
+                primary: true;
+                enabled: !root.busy;
+                clicked => { root.add-app-clicked(); }
+            }
+        }
+    }
+
+    // Search + filter bar
+    HorizontalLayout {
+        spacing: 8px;
+
+        LineEdit {
+            width: 280px;
+            height: Theme.input-height;
+            placeholder-text: "Filter by name or ID...";
+            text <=> root.search-query;
+            edited(text) => {
+                root.filter-changed(text, root.status-filter);
+            }
+        }
+
+        FilterChip {
+            label: "All";
+            active: root.status-filter == 0;
+            clicked => {
+                root.status-filter = 0;
+                root.filter-changed(root.search-query, 0);
+            }
+        }
+
+        FilterChip {
+            label: "Updates";
+            active: root.status-filter == 1;
+            clicked => {
+                root.status-filter = 1;
+                root.filter-changed(root.search-query, 1);
+            }
+        }
+
+        FilterChip {
+            label: "Download Only";
+            active: root.status-filter == 2;
+            clicked => {
+                root.status-filter = 2;
+                root.filter-changed(root.search-query, 2);
+            }
+        }
+
+        FilterChip {
+            label: "Errors";
+            active: root.status-filter == 3;
+            clicked => {
+                root.status-filter = 3;
+                root.filter-changed(root.search-query, 3);
+            }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    // Empty state (no tracked apps at all)
+    if root.total-app-count == 0: SectionCard {
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 12px;
+            padding: 36px;
+
+            Text {
+                text: "No applications tracked yet";
+                color: Theme.text-primary;
+                font-size: 17px;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: "GetVe never scans or modifies apps outside your list.\nAdd a user-driven source URL or import a declarative JSON config to get started.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-body;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+
+                ActionButton {
+                    text: "Add New";
+                    primary: true;
+                    clicked => { root.add-app-clicked(); }
+                }
+
+                ActionButton {
+                    text: "From Repo";
+                    clicked => { root.add-from-repo-clicked(); }
+                }
+
+                ActionButton {
+                    text: "Import";
+                    clicked => { root.import-clicked(); }
+                }
+            }
+        }
+    }
+
+    // Empty filter state
+    if root.total-app-count > 0 && root.rows.length == 0: SectionCard {
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+            padding: 28px;
+
+            Text {
+                text: "No tracked apps match the current filter";
+                color: Theme.text-primary;
+                font-size: Theme.font-heading;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                ActionButton {
+                    text: "Clear Filter";
+                    clicked => {
+                        root.search-query = "";
+                        root.status-filter = 0;
+                        root.filter-changed("", 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // App list
+    if root.rows.length > 0: ScrollView {
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            spacing: 10px;
+            padding-right: 6px;
+            padding-bottom: 12px;
+            alignment: start;
+
+            for row in root.rows: VerticalLayout {
+                spacing: 8px;
+
+                if row.show-group-header: HorizontalLayout {
+                    padding-top: 6px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: row.group-header.to-uppercase();
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-caption;
+                        font-weight: 700;
+                        letter-spacing: 0.6px;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 1px;
+                        y: (parent.height - self.height) / 2;
+                        background: Theme.border-subtle;
+                    }
+                }
+
+                AppRowCard {
+                    item: row;
+                    busy: root.busy;
+                    check-clicked(id) => { root.check-app-clicked(id); }
+                    download-clicked(id) => { root.download-app-clicked(id); }
+                    install-clicked(id) => { root.install-app-clicked(id); }
+                    notes-clicked(id) => { root.notes-app-clicked(id); }
+                    skip-clicked(id) => { root.skip-app-clicked(id); }
+                    toggle-hold-clicked(id, held) => { root.toggle-hold-app-clicked(id, held); }
+                    rollback-clicked(id) => { root.rollback-app-clicked(id); }
+                    edit-clicked(id) => { root.edit-app-clicked(id); }
+                    export-clicked(id) => { root.export-app-clicked(id); }
+                    remove-clicked(id) => { root.remove-app-clicked(id); }
+                }
+            }
+        }
+    }
+}

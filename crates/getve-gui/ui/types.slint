@@ -1,0 +1,168 @@
+export struct AppRowData {
+    id: string,
+    name: string,
+    source-type-label: string,
+    format-label: string,
+    capability-label: string,
+    installed-version: string,
+    latest-version: string,
+    status-key: string,
+    status-label: string,
+    last-error: string,
+    can-install: bool,
+    requires-elevation: bool,
+    has-update: bool,
+    icon: image,
+    has-icon: bool,
+    monogram: string,
+    show-group-header: bool,
+    group-header: string,
+    auto-download: bool,
+    has-release-notes: bool,
+    hold-updates: bool,
+    skipped-version: string,
+    has-restore-point: bool,
+    latest-restore-version: string,
+}
+
+export struct AppFormData {
+    is-edit: bool,
+    id: string,
+    name: string,
+    // 0 = git_forge, 1 = json_manifest, 2 = html_page, 3 = direct_url
+    source-type-index: int,
+    source-url: string,
+    follow-redirects: bool,
+    custom-headers-text: string,
+    // 0 = auto, 1 = github, 2 = gitlab, 3 = gitea, 4 = forgejo, 5 = codeberg
+    forge-kind-index: int,
+    include-prereleases: bool,
+    // 0 = AppImage, 1 = RPM, 2 = DEB, 3 = ArchPkg, 4 = Flatpak, 5 = Tarball, 6 = Custom
+    asset-preset-index: int,
+    asset-regex: string,
+    link-css-selector: string,
+    link-regex: string,
+    version-css-selector: string,
+    version-regex: string,
+    version-capture-group: string,
+    version-jsonpath: string,
+    download-url-jsonpath: string,
+    json-filter: string,
+    release-notes-jsonpath: string,
+    // 0 = semver_desc, 1 = page_order, 2 = lexicographical_desc
+    sort-by-index: int,
+    allowed-domains-text: string,
+    // 0 = none, 1 = sha256, 2 = sha512
+    checksum-type-index: int,
+    checksum-jsonpath: string,
+    checksum-url-template: string,
+    checksum-regex: string,
+    gpg-key-url: string,
+    // 0 = rpm, 1 = deb, 2 = arch_pkg, 3 = appimage, 4 = flatpak, 5 = tarball, 6 = binary
+    package-format-index: int,
+    installed-package-name: string,
+    track-only: bool,
+    download-dir: string,
+    show-all-discovery-fields: bool,
+    auto-download: bool,
+}
+
+export struct TestPreviewData {
+    has-result: bool,
+    is-running: bool,
+    is-error: bool,
+    error-message: string,
+    selected-version: string,
+    download-url: string,
+    filename: string,
+    candidates-evaluated: string,
+    capability-label: string,
+    installed-version: string,
+    update-available: bool,
+    checksum-summary: string,
+    checksum-is-warning: bool,
+    redirect-trace: string,
+    notes: string,
+}
+
+export struct InstallModalData {
+    visible: bool,
+    is-running: bool,
+    requires-elevation: bool,
+    pkexec-available: bool,
+    app-id: string,
+    app-name: string,
+    format-label: string,
+    capability-label: string,
+    current-version: string,
+    new-version: string,
+    download-url: string,
+    local-file: string,
+    verification-summary: string,
+    verification-is-verified: bool,
+    elevation-command: string,
+    rootless-command: string,
+    target-paths-text: string,
+    error-message: string,
+}
+
+export struct ImportPreviewItem {
+    id: string,
+    name: string,
+    format-label: string,
+    source-type-label: string,
+    allowed-domains: string,
+}
+
+export struct CatalogRecipeRowData {
+    id: string,
+    name: string,
+    description: string,
+    category: string,
+    tags-summary: string,
+    source-url: string,
+    format-label: string,
+    compatibility-key: string,
+    compatibility-label: string,
+    is-installable: bool,
+    already-tracked: bool,
+    selected: bool,
+}
+
+export struct SettingsData {
+    // 0..=8 matching CheckInterval::ALL
+    check-interval-index: int,
+    // 0 = System, 1 = Dark, 2 = Light
+    theme-index: int,
+    // 0 = Alphabetical, 1 = Recently Updated
+    sort-order-index: int,
+    // 0 = None, 1 = Installed, 2 = Source
+    group-by-index: int,
+    recipe-catalog-url: string,
+    units-installed: bool,
+    service-path: string,
+    timer-path: string,
+    exec-start: string,
+    systemctl-available: bool,
+    enabled-state: string,
+    active-state: string,
+    next-trigger: string,
+    distro-name: string,
+    package-managers-summary: string,
+    pkexec-status: string,
+    config-dir: string,
+    settings-path: string,
+    data-dir: string,
+    cache-dir: string,
+    status-message: string,
+    status-is-error: bool,
+    minimize-to-tray: bool,
+    start-at-login: bool,
+    tray-available: bool,
+    desktop-status-message: string,
+    desktop-status-is-warning: bool,
+    // 0 = None, 1 = Flagged Only, 2 = All
+    auto-download-mode-index: int,
+    // 0 = None, 1 = Non-Admin Only, 2 = All (prompts for password)
+    auto-install-mode-index: int,
+}

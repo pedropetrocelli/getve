@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=GetVe
+GenericName=Application Updater
+Comment=User-driven Linux application updater
+Exec=getve-gui
+Icon=io.github.pedropetrocelli.getve
+Terminal=false
+Categories=System;
+Keywords=updater;packages;appimage;rpm;deb;releases;
+StartupNotify=true
+StartupWMClass=io.github.pedropetrocelli.getve

@@ -1,0 +1,256 @@
+import { Theme } from "../theme.slint";
+
+export component StatusBadge inherits Rectangle {
+    in property <string> status-key: "unknown";
+    in property <string> label: "Not Checked";
+
+    height: 22px;
+    border-radius: Theme.radius-pill;
+    border-width: 1px;
+
+    background: (status-key == "update_available" || status-key == "installable") ? Theme.status-update-bg
+        : status-key == "up_to_date" ? Theme.status-uptodate-bg
+        : status-key == "download_only" ? Theme.status-download-bg
+        : (status-key == "paused" || status-key == "held") ? Theme.status-neutral-bg
+        : status-key == "error" ? Theme.danger-bg
+        : Theme.status-neutral-bg;
+
+    border-color: (status-key == "update_available" || status-key == "installable") ? Theme.status-update-fg.with-alpha(0.35)
+        : status-key == "up_to_date" ? Theme.status-uptodate-fg.with-alpha(0.28)
+        : status-key == "download_only" ? Theme.status-download-fg.with-alpha(0.35)
+        : (status-key == "paused" || status-key == "held") ? Theme.status-neutral-fg.with-alpha(0.32)
+        : status-key == "error" ? Theme.danger.with-alpha(0.38)
+        : Theme.border-subtle;
+
+    private property <color> fg: (status-key == "update_available" || status-key == "installable") ? Theme.status-update-fg
+        : status-key == "up_to_date" ? Theme.status-uptodate-fg
+        : status-key == "download_only" ? Theme.status-download-fg
+        : (status-key == "paused" || status-key == "held") ? Theme.status-neutral-fg
+        : status-key == "error" ? Theme.danger
+        : Theme.status-neutral-fg;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 5px;
+        alignment: center;
+
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.fg;
+        }
+
+        Text {
+            text: root.label;
+            color: root.fg;
+            font-size: Theme.font-caption;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component TagChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> accent: false;
+
+    height: 22px;
+    border-radius: Theme.radius-pill;
+    background: accent ? Theme.accent-soft-bg : Theme.bg-input;
+    border-width: 1px;
+    border-color: accent ? Theme.accent-soft-fg.with-alpha(0.32) : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.accent ? Theme.accent-soft-fg : Theme.text-secondary;
+            font-size: Theme.font-caption;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SectionCard inherits Rectangle {
+    border-radius: Theme.radius-lg;
+    background: Theme.bg-surface;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    @children
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    height: compact ? 28px : 34px;
+    min-width: compact ? 60px : 76px;
+    border-radius: Theme.radius-md;
+    border-width: primary ? 0px : 1px;
+    border-color: danger ? Theme.danger.with-alpha(0.45)
+        : ta.has-hover ? Theme.border-strong
+        : Theme.border-subtle;
+
+    background: !enabled ? Theme.bg-input
+        : primary ? (ta.pressed ? Theme.accent-pressed : ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : danger ? (ta.pressed ? Theme.danger-bg : ta.has-hover ? Theme.danger-bg : Theme.bg-surface)
+        : (ta.pressed ? Theme.bg-hover : ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+
+    opacity: enabled ? 1.0 : 0.55;
+
+    HorizontalLayout {
+        padding-left: compact ? 10px : 14px;
+        padding-right: compact ? 10px : 14px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-size: compact ? Theme.font-small : Theme.font-small;
+            font-weight: primary ? 700 : 500;
+            color: !root.enabled ? Theme.text-muted
+                : root.primary ? Theme.on-accent
+                : root.danger ? Theme.danger
+                : Theme.text-primary;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    height: 28px;
+    border-radius: Theme.radius-pill;
+    border-width: 1px;
+    border-color: active ? Theme.accent : Theme.border-subtle;
+    background: active ? Theme.accent-soft-bg : (ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: Theme.font-small;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? Theme.accent-soft-fg : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    border-width: root.checked ? 0px : 1px;
+    border-color: Theme.border-strong;
+    background: root.checked
+        ? (ta.has-hover && root.enabled ? Theme.accent-hover : Theme.accent)
+        : (ta.has-hover && root.enabled ? Theme.bg-hover : Theme.bg-input);
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    animate background { duration: 120ms; }
+
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        y: 3px;
+        x: root.checked ? 23px : 3px;
+        border-radius: 9px;
+        background: root.checked ? Theme.on-accent : Theme.text-secondary;
+
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component DetailsToggleButton inherits Rectangle {
+    in property <bool> expanded: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: Theme.radius-md;
+    background: ta.has-hover ? Theme.bg-hover : transparent;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+
+        Text {
+            text: root.expanded ? "▴ Hide details" : "▾ Show details";
+            color: ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+            font-size: Theme.font-small;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component FormFieldLabel inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint: "";
+    spacing: 2px;
+
+    Text {
+        text: root.label;
+        color: Theme.text-primary;
+        font-size: Theme.font-small;
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+
+    if root.hint != "": Text {
+        text: root.hint;
+        color: Theme.text-muted;
+        font-size: Theme.font-caption;
+        wrap: word-wrap;
+    }
+}

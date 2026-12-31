@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Override package version for dry-run build (defaults to Cargo.toml version)"
+        required: false
+        type: string
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Install container build and packaging dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            ca-certificates \
+            git \
+            pkg-config \
+            libfontconfig1-dev \
+            file \
+            desktop-file-utils
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve and validate version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          CARGO_VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_section=1; next }
+            /^\[/ { in_section=0 }
+            in_section && /^version[[:space:]]*=/ {
+              gsub(/.*=[[:space:]]*"/, "")
+              gsub(/".*/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "${CARGO_VERSION}" ]; then
+            echo "error: failed to read workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            GETVE_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "${GETVE_VERSION}" != "${CARGO_VERSION}" ]; then
+              echo "error: tag version '${GETVE_VERSION}' does not match Cargo.toml version '${CARGO_VERSION}'" >&2
+              exit 1
+            fi
+          elif [ -n "${INPUT_VERSION}" ]; then
+            GETVE_VERSION="${INPUT_VERSION}"
+          else
+            GETVE_VERSION="${CARGO_VERSION}"
+          fi
+
+          echo "GETVE_VERSION=${GETVE_VERSION}" >> "${GITHUB_ENV}"
+          echo "Resolved release version: ${GETVE_VERSION}"
+
+      - name: Validate desktop entry and shell scripts
+        run: |
+          desktop-file-validate packaging/desktop/io.github.pedropetrocelli.getve.desktop
+          sh -n packaging/appimage/AppRun
+          bash -n packaging/appimage/build-appimage.sh
+
+      - name: Build and strip release binaries
+        run: |
+          cargo build --release --locked --bin getve --bin getve-gui
+          strip target/release/getve target/release/getve-gui
+
+      - name: Install nfpm and appimagetool
+        run: |
+          NFPM_VERSION="2.49.2"
+          NFPM_SHA256="494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            -o /tmp/nfpm.tar.gz
+          printf '%s  %s\n' "${NFPM_SHA256}" /tmp/nfpm.tar.gz | sha256sum -c -
+          tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+          rm -f /tmp/nfpm.tar.gz
+          nfpm --version
+
+          APPIMAGETOOL_VERSION="1.9.1"
+          APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" \
+            -o /usr/local/bin/appimagetool
+          printf '%s  %s\n' "${APPIMAGETOOL_SHA256}" /usr/local/bin/appimagetool | sha256sum -c -
+          chmod 0755 /usr/local/bin/appimagetool
+
+      - name: Build native multi-distro packages
+        run: |
+          mkdir -p dist
+          nfpm pkg --config packaging/nfpm.yaml --packager rpm --target "dist/getve-${GETVE_VERSION}-1.x86_64.rpm"
+          nfpm pkg --config packaging/nfpm.yaml --packager deb --target "dist/getve_${GETVE_VERSION}_amd64.deb"
+          nfpm pkg --config packaging/nfpm.yaml --packager archlinux --target "dist/getve-${GETVE_VERSION}-1-x86_64.pkg.tar.zst"
+
+      - name: Build and smoke-test AppImage
+        run: |
+          ./packaging/appimage/build-appimage.sh \
+            --version "${GETVE_VERSION}" \
+            --bin-dir target/release \
+            --output-dir dist \
+            --appimagetool /usr/local/bin/appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 "./dist/GetVe-${GETVE_VERSION}-x86_64.AppImage" --version
+          APPIMAGE_EXTRACT_AND_RUN=1 "./dist/GetVe-${GETVE_VERSION}-x86_64.AppImage" --gui --version
+          APPIMAGE_EXTRACT_AND_RUN=1 "./dist/GetVe-${GETVE_VERSION}-x86_64.AppImage" --help >/dev/null
+
+      - name: Generate SHA256SUMS
+        run: |
+          (
+            cd dist
+            sha256sum \
+              "getve-${GETVE_VERSION}-1.x86_64.rpm" \
+              "getve_${GETVE_VERSION}_amd64.deb" \
+              "getve-${GETVE_VERSION}-1-x86_64.pkg.tar.zst" \
+              "GetVe-${GETVE_VERSION}-x86_64.AppImage" \
+              > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: getve-${{ env.GETVE_VERSION }}-x86_64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.rpm
+            dist/*.deb
+            dist/*.pkg.tar.zst
+            dist/*.AppImage
+            dist/SHA256SUMS

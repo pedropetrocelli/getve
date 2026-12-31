@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "getve-rpm",
+  "name": "GetVe (RPM)",
+  "source_type": "git_forge",
+  "source_url": "https://github.com/pedropetrocelli/getve",
+  "discovery": {
+    "forge_kind": "github",
+    "asset_regex": "(?i)getve-.*x86_64\\.rpm$"
+  },
+  "verification": {
+    "allowed_domains": [
+      "github.com",
+      "api.github.com",
+      "objects.githubusercontent.com",
+      "release-assets.githubusercontent.com"
+    ],
+    "checksum_type": "sha256",
+    "checksum_url_template": "SHA256SUMS"
+  },
+  "package": {
+    "format": "rpm",
+    "installed_package_name": "getve"
+  }
+}

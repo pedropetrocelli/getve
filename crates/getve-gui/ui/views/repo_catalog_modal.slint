@@ -1,0 +1,344 @@
+import { CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { CatalogRecipeRowData } from "../types.slint";
+import { ActionButton, FilterChip, StatusBadge, TagChip } from "../components/status_badge.slint";
+
+export component RepoCatalogModal inherits Rectangle {
+    in property <string> catalog-url: "";
+    in property <string> generated-at: "";
+    in property <int> total-count: 0;
+    in property <bool> loading: false;
+    in property <bool> importing: false;
+    in property <bool> catalog-disabled: false;
+    in property <string> error-message: "";
+    in-out property <string> search-query: "";
+    // 0 = All Formats, 1 = rpm, 2 = deb, 3 = arch_pkg, 4 = appimage, 5 = flatpak, 6 = tarball, 7 = binary
+    in-out property <int> format-filter-index: 0;
+    in-out property <bool> installable-only: false;
+    in-out property <bool> overwrite: false;
+    in property <[CatalogRecipeRowData]> rows: [];
+    in property <int> selected-count: 0;
+
+    callback refresh-clicked();
+    callback open-settings-clicked();
+    callback filter-changed(string, int, bool);
+    callback toggle-select-clicked(string);
+    callback cancel-clicked();
+    callback import-selected-clicked(bool);
+
+    background: Theme.overlay-scrim;
+    TouchArea {}
+
+    Rectangle {
+        width: min(880px, parent.width - 48px);
+        height: min(680px, parent.height - 48px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-elevated;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            // Header
+            HorizontalLayout {
+                spacing: 12px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 2px;
+
+                    Text {
+                        text: "Add from Repo";
+                        color: Theme.text-primary;
+                        font-size: 17px;
+                        font-weight: 700;
+                    }
+
+                    Text {
+                        min-width: 0px;
+                        text: root.catalog-url != "" ? root.catalog-url : "(catalog disabled)";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-caption;
+                        overflow: elide;
+                    }
+
+                    if !root.loading && root.error-message == "" && root.total-count > 0: Text {
+                        min-width: 0px;
+                        text: root.rows.length + " of " + root.total-count + " recipe(s) shown"
+                            + (root.generated-at != "" ? " · index generated " + root.generated-at : "");
+                        color: Theme.text-muted;
+                        font-size: Theme.font-caption;
+                        overflow: elide;
+                    }
+                }
+
+                ActionButton {
+                    text: root.loading ? "Refreshing…" : "Refresh";
+                    compact: true;
+                    horizontal-stretch: 0;
+                    y: (parent.height - self.height) / 2;
+                    enabled: !root.loading && !root.importing && !root.catalog-disabled;
+                    clicked => { root.refresh-clicked(); }
+                }
+            }
+
+            // Local search & filter controls
+            HorizontalLayout {
+                spacing: 12px;
+
+                LineEdit {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    height: Theme.input-height;
+                    placeholder-text: "Search recipes by name, ID, description, tag, or format...";
+                    text <=> root.search-query;
+                    edited(text) => {
+                        root.filter-changed(text, root.format-filter-index, root.installable-only);
+                    }
+                }
+
+                ComboBox {
+                    width: 150px;
+                    horizontal-stretch: 0;
+                    height: Theme.input-height;
+                    model: [
+                        "All Formats",
+                        "rpm",
+                        "deb",
+                        "arch_pkg",
+                        "appimage",
+                        "flatpak",
+                        "tarball",
+                        "binary"
+                    ];
+                    current-index: root.format-filter-index;
+                    selected(value) => {
+                        root.format-filter-index = self.current-index;
+                        root.filter-changed(root.search-query, self.current-index, root.installable-only);
+                    }
+                }
+
+                FilterChip {
+                    label: "Installable Only";
+                    horizontal-stretch: 0;
+                    y: (parent.height - self.height) / 2;
+                    active: root.installable-only;
+                    clicked => {
+                        root.installable-only = !root.installable-only;
+                        root.filter-changed(root.search-query, root.format-filter-index, root.installable-only);
+                    }
+                }
+            }
+
+            // Loading state banner
+            if root.loading: Rectangle {
+                border-radius: Theme.radius-sm;
+                background: Theme.info-bg;
+                border-width: 1px;
+                border-color: Theme.info.with-alpha(0.35);
+
+                HorizontalLayout {
+                    padding: 12px;
+                    Text {
+                        text: "Fetching recipe catalog on demand…";
+                        color: Theme.info;
+                        font-size: Theme.font-small;
+                        font-weight: 600;
+                    }
+                }
+            }
+
+            // Error / disabled state banner
+            if root.error-message != "": Rectangle {
+                border-radius: Theme.radius-sm;
+                background: Theme.danger-bg;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.4);
+
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.error-message;
+                        color: Theme.danger;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+
+                    ActionButton {
+                        text: "Open Settings";
+                        compact: true;
+                        clicked => { root.open-settings-clicked(); }
+                    }
+                }
+            }
+
+            // Empty / no-match states
+            if !root.loading && root.error-message == "" && root.rows.length == 0: Rectangle {
+                vertical-stretch: 1;
+                border-radius: Theme.radius-md;
+                background: Theme.bg-surface-alt;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    padding: 24px;
+
+                    Text {
+                        text: root.total-count == 0
+                            ? "No recipes available in this catalog."
+                            : "No recipes match the current search or filter.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-body;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            // Scrollable recipe list
+            if root.rows.length > 0: catalog-scroll := ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    width: max(0px, catalog-scroll.visible-width - 2px);
+                    spacing: 8px;
+                    padding-right: 6px;
+                    alignment: start;
+
+                    for item in root.rows: Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: item.selected ? Theme.accent-soft-bg : Theme.bg-input;
+                        border-width: 1px;
+                        border-color: item.selected ? Theme.accent.with-alpha(0.55) : Theme.border-subtle;
+
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 12px;
+
+                            CheckBox {
+                                checked: item.selected;
+                                toggled => {
+                                    root.toggle-select-clicked(item.id);
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                spacing: 4px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: item.name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-body;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+
+                                    TagChip { label: item.id; }
+
+                                    if item.category != "": TagChip { label: item.category; }
+
+                                    TagChip {
+                                        label: item.format-label;
+                                        accent: true;
+                                    }
+
+                                    StatusBadge {
+                                        status-key: item.compatibility-key;
+                                        label: item.compatibility-label;
+                                    }
+
+                                    if item.already-tracked: TagChip {
+                                        label: "Already Tracked";
+                                    }
+                                }
+
+                                if item.description != "": Text {
+                                    text: item.description;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-small;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    min-width: 0px;
+                                    text: item.source-url;
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-caption;
+                                    overflow: elide;
+                                }
+
+                                if item.tags-summary != "": Text {
+                                    text: "Tags: " + item.tags-summary;
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-caption;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Selection options row
+            HorizontalLayout {
+                spacing: 12px;
+
+                CheckBox {
+                    text: "Overwrite already tracked";
+                    checked <=> root.overwrite;
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Text {
+                    text: root.selected-count + " selected";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-small;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            // Footer: Cancel bottom-left, primary action bottom-right
+            HorizontalLayout {
+                spacing: 12px;
+
+                ActionButton {
+                    text: "Cancel";
+                    enabled: !root.importing;
+                    clicked => { root.cancel-clicked(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                ActionButton {
+                    text: root.importing ? "Importing…" : "Import Selected";
+                    primary: true;
+                    enabled: !root.loading && !root.importing && root.selected-count > 0;
+                    clicked => { root.import-selected-clicked(root.overwrite); }
+                }
+            }
+        }
+    }
+}

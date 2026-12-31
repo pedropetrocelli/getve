@@ -1,0 +1,102 @@
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    // 0 = System (follows Palette.color-scheme, falls back to Dark on unknown)
+    // 1 = Dark
+    // 2 = Light
+    in-out property <int> mode: 0;
+
+    // Tracks the system color scheme explicitly as a fallback safeguard.
+    in-out property <bool> system-is-light: Palette.color-scheme == ColorScheme.light;
+
+    out property <bool> is-light: mode == 2 ? true
+        : mode == 1 ? false
+        : (Palette.color-scheme == ColorScheme.light ? true
+           : (Palette.color-scheme == ColorScheme.dark ? false : system-is-light));
+
+    public function set-mode(m: int) {
+        self.mode = m;
+        if (m == 1) {
+            Palette.color-scheme = ColorScheme.dark;
+        } else if (m == 2) {
+            Palette.color-scheme = ColorScheme.light;
+        } else {
+            Palette.color-scheme = ColorScheme.unknown;
+        }
+    }
+
+    // Typography & spacing constants (design.md Sections 3 & 4)
+    out property <length> font-title: 20px;
+    out property <length> font-heading: 15px;
+    out property <length> font-body: 14px;
+    out property <length> font-small: 12px;
+    out property <length> font-caption: 11px;
+
+    out property <length> space-xs: 4px;
+    out property <length> space-sm: 8px;
+    out property <length> space-md: 12px;
+    out property <length> space-lg: 16px;
+    out property <length> space-page: 20px;
+    out property <length> space-xl: 24px;
+
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 8px;
+    out property <length> radius-icon: 10px;
+    out property <length> radius-lg: 12px;
+    out property <length> radius-pill: 999px;
+
+    out property <length> input-height: 36px;
+
+    // Core brand & surface tokens (design.md Section 2)
+    out property <color> bg-canvas: is-light ? #F6FAF9 : #091315;
+    out property <color> bg-surface: is-light ? #FFFFFF : #101C20;
+    out property <color> bg-input: is-light ? #F0F6F4 : #0C1619;
+    out property <color> bg-hover: is-light ? #E6F0ED : #16262B;
+    out property <color> bg-surface-alt: bg-input;
+    out property <color> bg-elevated: bg-surface;
+    out property <color> code-bg: bg-input;
+    out property <color> overlay-scrim: is-light ? #09131566 : #000000b3;
+
+    // Borders
+    out property <color> border-subtle: is-light ? #D4E2DF : #1E3238;
+    out property <color> border: border-subtle;
+    out property <color> border-strong: is-light ? #B7CCC7 : #2B464E;
+
+    // Text
+    out property <color> text-primary: is-light ? #091315 : #EDF4F2;
+    out property <color> text-secondary: is-light ? #3F5552 : #93A9A4;
+    out property <color> text-muted: is-light ? #647A76 : #647D78;
+
+    // Accent (WCAG-verified: Dark uses #091315 on #10B981, Light uses #FFFFFF on #047857)
+    out property <color> accent: is-light ? #047857 : #10B981;
+    out property <color> accent-hover: is-light ? #059669 : #14C98D;
+    out property <color> accent-pressed: is-light ? #065F46 : #0D9B6C;
+    out property <color> on-accent: is-light ? #FFFFFF : #091315;
+    out property <color> accent-fg: on-accent;
+    out property <color> accent-soft-bg: is-light ? #E6F7F1 : #102B26;
+    out property <color> accent-soft: accent-soft-bg;
+    out property <color> accent-soft-fg: is-light ? #047857 : #34D399;
+
+    // Semantic status tokens (design.md Section 2)
+    out property <color> status-update-bg: is-light ? #E6F7F1 : #102B26;
+    out property <color> status-update-fg: is-light ? #047857 : #34D399;
+    out property <color> status-uptodate-bg: is-light ? #EDF3F1 : #152428;
+    out property <color> status-uptodate-fg: is-light ? #3F5552 : #93A9A4;
+    out property <color> status-download-bg: is-light ? #E0F2FE : #0E2436;
+    out property <color> status-download-fg: is-light ? #0369A1 : #38BDF8;
+    out property <color> status-neutral-bg: is-light ? #F0F4F3 : #142024;
+    out property <color> status-neutral-fg: is-light ? #526663 : #8CA19C;
+
+    out property <color> warning-bg: is-light ? #FEF3C7 : #2B200D;
+    out property <color> warning: is-light ? #B45309 : #FBBF24;
+    out property <color> danger-bg: is-light ? #FEE2E2 : #2D1418;
+    out property <color> danger: is-light ? #DC2626 : #F87171;
+
+    // Harmonized convenience aliases
+    out property <color> success-bg: status-update-bg;
+    out property <color> success: status-update-fg;
+    out property <color> info-bg: status-download-bg;
+    out property <color> info: status-download-fg;
+    out property <color> neutral-badge-bg: status-neutral-bg;
+    out property <color> neutral-badge-fg: status-neutral-fg;
+}

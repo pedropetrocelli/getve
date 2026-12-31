@@ -1,0 +1,100 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ActionButton, TagChip } from "../components/status_badge.slint";
+
+export component ReleaseNotesModal inherits Rectangle {
+    in property <string> app-name: "";
+    in property <string> version: "";
+    in property <string> notes: "";
+
+    callback close-clicked();
+
+    background: Theme.overlay-scrim;
+
+    TouchArea {
+        clicked => { root.close-clicked(); }
+    }
+
+    Rectangle {
+        width: min(720px, root.width - 48px);
+        height: min(560px, root.height - 64px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-surface;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: root.app-name != "" ? root.app-name + " — Release Notes" : "Release Notes";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-heading;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+
+                if root.version != "": TagChip {
+                    label: "v" + root.version;
+                    accent: true;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: Theme.radius-md;
+                background: Theme.bg-input;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+
+                ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        alignment: start;
+
+                        Text {
+                            text: root.notes;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            // Footer: Close bottom-left
+            HorizontalLayout {
+                spacing: 12px;
+
+                ActionButton {
+                    text: "Close";
+                    clicked => { root.close-clicked(); }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+}

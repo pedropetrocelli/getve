@@ -1,0 +1,8 @@
+[Unit]
+Description=GetVe background application update check
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/getve check --notify
+NoNewPrivileges=yes

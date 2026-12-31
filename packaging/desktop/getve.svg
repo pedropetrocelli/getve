@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="GetVe">
+  <rect x="0" y="0" width="128" height="128" rx="22.5" fill="#10B981" />
+  <path
+    d="M 26.6 35.6 L 60.84 98.62 A 3.6 3.6 0 0 0 67.16 98.62 L 101.4 35.6"
+    fill="none"
+    stroke="#091315"
+    stroke-width="12.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M 64 22.2 L 64 43"
+    fill="none"
+    stroke="#091315"
+    stroke-width="12"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 51 41 L 77 41 L 64 55.6 Z"
+    fill="#091315"
+    stroke="#091315"
+    stroke-width="4.8"
+    stroke-linejoin="round"
+  />
+</svg>

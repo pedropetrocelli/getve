@@ -1,0 +1,50 @@
+name: Validate and Build Recipe Index
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  validate:
+    name: Validate Recipes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Validate recipes and metadata
+        run: python3 scripts/build_index.py --check
+
+  build-index:
+    name: Rebuild index.json
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Rebuild catalog index
+        run: python3 scripts/build_index.py --update-if-changed
+
+      - name: Commit updated index.json
+        run: |
+          if git diff --quiet index.json && git ls-files --error-unmatch index.json >/dev/null 2>&1; then
+            echo "index.json unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.json
+          if git diff --cached --quiet; then
+            echo "No staged changes in index.json."
+            exit 0
+          fi
+          git commit -m "chore: rebuild recipe catalog index.json [skip ci]"
+          git push

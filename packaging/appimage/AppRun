@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+export PATH="${HERE}/usr/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"
+export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+if [ "$#" -eq 0 ]; then
+    exec "${HERE}/usr/bin/getve-gui"
+fi
+
+case "$1" in
+    --gui)
+        shift
+        exec "${HERE}/usr/bin/getve-gui" "$@"
+        ;;
+    --minimized)
+        exec "${HERE}/usr/bin/getve-gui" "$@"
+        ;;
+    add|edit|remove|list|test|check|timer|download|install|export|import|catalog|backup|rollback|help|-h|--help|-V|--version)
+        exec "${HERE}/usr/bin/getve" "$@"
+        ;;
+    *)
+        exec "${HERE}/usr/bin/getve" "$@"
+        ;;
+esac

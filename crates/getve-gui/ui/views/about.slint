@@ -1,0 +1,208 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ActionButton, SectionCard, TagChip } from "../components/status_badge.slint";
+
+component PrincipleBullet inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> detail;
+
+    spacing: 10px;
+    alignment: start;
+
+    Rectangle {
+        width: 6px;
+        height: 6px;
+        y: 6px;
+        border-radius: 3px;
+        background: Theme.accent;
+    }
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+
+        Text {
+            text: root.label;
+            color: Theme.text-primary;
+            font-size: Theme.font-body;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: root.detail;
+            color: Theme.text-secondary;
+            font-size: Theme.font-small;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component AboutView inherits ScrollView {
+    in property <string> app-version: "";
+    callback open-external-url(string);
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-lg;
+        alignment: start;
+
+        HorizontalLayout {
+            alignment: center;
+
+            SectionCard {
+                width: min(660px, root.width - 2 * Theme.space-xl);
+
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 20px;
+
+                    // Brand header
+                    VerticalLayout {
+                        spacing: 10px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            alignment: center;
+
+                            Image {
+                                width: 64px;
+                                height: 64px;
+                                source: @image-url("../../../../packaging/desktop/getve.svg");
+                                image-fit: contain;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+
+                            Text {
+                                text: "GetVe";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-title;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+
+                            if root.app-version != "": TagChip {
+                                label: "v" + root.app-version;
+                                accent: true;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        Text {
+                            text: "Free, open-source, user-driven Linux application updater";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-body;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+
+                    // License & ethos
+                    VerticalLayout {
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            Text {
+                                text: "License & Core Principles";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-heading;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            TagChip {
+                                label: "GPL-3.0-only (GUI) · GPL-3.0-or-later (Core/CLI)";
+                            }
+                        }
+
+                        Text {
+                            text: "Distributed GUI binaries are licensed under GNU GPL v3.0 only (GPL-3.0-only, due to Slint). The getve-core library and getve-cli source code are licensed under GNU GPL v3.0 or later (GPL-3.0-or-later). GetVe is 100% free and open source forever — built for calm, transparent, user-controlled updates directly from upstream sources.";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+
+                        VerticalLayout {
+                            spacing: 10px;
+
+                            PrincipleBullet {
+                                label: "Zero telemetry & zero lock-in";
+                                detail: "No analytics, no accounts, no ads, no paywalls, and no central app store controlling what you install.";
+                            }
+
+                            PrincipleBullet {
+                                label: "Strict store non-interference";
+                                detail: "GetVe tracks only the apps you add and never scans, modifies, or locks packages managed outside GetVe.";
+                            }
+
+                            PrincipleBullet {
+                                label: "Declarative rules & domain pinning";
+                                detail: "Shareable configs are pure data (no executable hooks). Redirects are pinned to allowed domains and checksums are checked before install.";
+                            }
+
+                            PrincipleBullet {
+                                label: "Explicit confirmation for root installs";
+                                detail: "Native package upgrades (.rpm, .deb, .pkg.tar.zst) always show the version, URL, verification status, and exact pkexec command first.";
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border-subtle;
+                    }
+
+                    // External links (validated HTTPS + opened via xdg-open)
+                    VerticalLayout {
+                        spacing: 10px;
+
+                        Text {
+                            text: "Project & Community Links";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-heading;
+                            font-weight: 600;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+
+                            ActionButton {
+                                text: "GitHub Repository";
+                                clicked => {
+                                    root.open-external-url("https://github.com/pedropetrocelli/getve");
+                                }
+                            }
+
+                            ActionButton {
+                                text: "Community Recipes";
+                                clicked => {
+                                    root.open-external-url("https://github.com/pedropetrocelli/getve-recipes");
+                                }
+                            }
+
+                            ActionButton {
+                                text: "Report an Issue";
+                                clicked => {
+                                    root.open-external-url("https://github.com/pedropetrocelli/getve/issues");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

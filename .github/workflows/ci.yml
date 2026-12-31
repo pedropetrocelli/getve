@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            desktop-file-utils \
+            systemd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Validate desktop entry and shell scripts
+        run: |
+          desktop-file-validate packaging/desktop/io.github.pedropetrocelli.getve.desktop
+          sh -n packaging/appimage/AppRun
+          bash -n packaging/appimage/build-appimage.sh
+
+      - name: Verify systemd user units
+        run: |
+          cargo build --bin getve
+          RUNTIME_DIR="$(mktemp -d)"
+          trap 'sudo rm -f /usr/bin/getve; rm -rf "${RUNTIME_DIR}"' EXIT
+          sudo ln -sf "${PWD}/target/debug/getve" /usr/bin/getve
+          XDG_RUNTIME_DIR="${RUNTIME_DIR}" systemd-analyze --user verify \
+            packaging/systemd/getve-check.service \
+            packaging/systemd/getve-check.timer

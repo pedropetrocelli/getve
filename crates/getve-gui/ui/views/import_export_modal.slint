@@ -1,0 +1,330 @@
+import { CheckBox, ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ImportPreviewItem } from "../types.slint";
+import { ActionButton, TagChip } from "../components/status_badge.slint";
+
+export component ImportModal inherits Rectangle {
+    in-out property <string> json-text: "";
+    in-out property <bool> overwrite: false;
+    in property <[ImportPreviewItem]> preview-items: [];
+    in property <string> validation-error: "";
+    in property <bool> busy: false;
+
+    callback browse-file-clicked();
+    callback validate-clicked(string);
+    callback cancel-clicked();
+    callback import-clicked(string, bool);
+
+    background: Theme.overlay-scrim;
+    TouchArea {}
+
+    Rectangle {
+        width: min(720px, parent.width - 48px);
+        height: min(620px, parent.height - 48px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-elevated;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: "Import JSON Configuration";
+                        color: Theme.text-primary;
+                        font-size: 17px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Supports a single AppConfig, an AppBundle, or a JSON array. Unknown fields and executable hooks are rejected.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-caption;
+                        wrap: word-wrap;
+                    }
+                }
+
+                ActionButton {
+                    text: "Open JSON File…";
+                    compact: true;
+                    enabled: !root.busy;
+                    clicked => { root.browse-file-clicked(); }
+                }
+            }
+
+            TextEdit {
+                vertical-stretch: 2;
+                min-height: 180px;
+                text <=> root.json-text;
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+
+                ActionButton {
+                    text: "Validate Preview";
+                    compact: true;
+                    clicked => { root.validate-clicked(root.json-text); }
+                }
+
+                CheckBox {
+                    text: "Overwrite existing apps with matching IDs";
+                    checked <=> root.overwrite;
+                }
+            }
+
+            if root.validation-error != "": Rectangle {
+                border-radius: Theme.radius-sm;
+                background: Theme.danger-bg;
+                border-width: 1px;
+                border-color: Theme.danger.with-alpha(0.4);
+                HorizontalLayout {
+                    padding: 9px;
+                    Text {
+                        text: root.validation-error;
+                        color: Theme.danger;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.preview-items.length > 0: VerticalLayout {
+                spacing: 6px;
+                vertical-stretch: 1;
+                max-height: 150px;
+
+                Text {
+                    text: "Validated " + root.preview-items.length + " app(s):";
+                    color: Theme.success;
+                    font-size: Theme.font-small;
+                    font-weight: 600;
+                }
+
+                ScrollView {
+                    VerticalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        for item in root.preview-items: Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.bg-surface-alt;
+                            border-width: 1px;
+                            border-color: Theme.border;
+
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 4px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    Text {
+                                        text: item.name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    TagChip { label: item.id; }
+                                    TagChip { label: item.source-type-label; }
+                                    TagChip { label: item.format-label; accent: true; }
+                                }
+
+                                Text {
+                                    text: "Allowed domains: " + item.allowed-domains;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-caption;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                ActionButton {
+                    text: "Cancel";
+                    enabled: !root.busy;
+                    clicked => { root.cancel-clicked(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                ActionButton {
+                    text: root.busy ? "Importing…" : "Import";
+                    primary: true;
+                    enabled: !root.busy && root.json-text != "";
+                    clicked => { root.import-clicked(root.json-text, root.overwrite); }
+                }
+            }
+        }
+    }
+}
+
+export component ExportModal inherits Rectangle {
+    in property <string> title: "Export JSON Configuration";
+    in property <string> json-text: "";
+    in property <string> suggested-filename: "getve-apps.json";
+    in-out property <bool> portable: true;
+    in property <bool> busy: false;
+
+    callback portable-toggled(bool);
+    callback save-file-clicked(string, string);
+    callback close-clicked();
+
+    background: Theme.overlay-scrim;
+    TouchArea {}
+
+    Rectangle {
+        width: min(720px, parent.width - 48px);
+        height: min(600px, parent.height - 48px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-elevated;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: root.title;
+                    color: Theme.text-primary;
+                    font-size: 17px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Strictly declarative JSON — safe to back up or share.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-caption;
+                }
+            }
+
+            CheckBox {
+                text: "Strip local paths for community sharing";
+                checked <=> root.portable;
+                toggled => {
+                    root.portable-toggled(self.checked);
+                }
+            }
+
+            TextEdit {
+                vertical-stretch: 1;
+                read-only: true;
+                text: root.json-text;
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                ActionButton {
+                    text: "Close";
+                    clicked => { root.close-clicked(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                ActionButton {
+                    text: root.busy ? "Saving…" : "Save to File…";
+                    primary: true;
+                    enabled: !root.busy && root.json-text != "";
+                    clicked => {
+                        root.save-file-clicked(root.suggested-filename, root.json-text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component RemoveModal inherits Rectangle {
+    in property <string> app-id;
+    in property <string> app-name;
+    in-out property <bool> purge-state: false;
+
+    callback cancel-clicked();
+    callback confirm-clicked(string, bool);
+
+    background: Theme.overlay-scrim;
+    TouchArea {}
+
+    Rectangle {
+        width: min(460px, parent.width - 48px);
+        height: 220px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-elevated;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            Text {
+                text: "Remove Tracked App";
+                color: Theme.text-primary;
+                font-size: 17px;
+                font-weight: 700;
+            }
+
+            Text {
+                text: "Remove \"" + root.app-name + "\" (" + root.app-id + ") from GetVe? This does not uninstall the application from your system.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-body;
+                wrap: word-wrap;
+            }
+
+            CheckBox {
+                text: "Also delete saved check & download state";
+                checked <=> root.purge-state;
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                ActionButton {
+                    text: "Cancel";
+                    clicked => { root.cancel-clicked(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                ActionButton {
+                    text: "Remove";
+                    danger: true;
+                    clicked => { root.confirm-clicked(root.app-id, root.purge-state); }
+                }
+            }
+        }
+    }
+}

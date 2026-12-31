@@ -1,0 +1,6 @@
+{
+  "description": "User-driven Linux desktop and CLI application updater (Fedora/RHEL RPM package).",
+  "category": "System",
+  "tags": ["updater", "rpm", "fedora", "getve"],
+  "homepage": "https://github.com/pedropetrocelli/getve"
+}

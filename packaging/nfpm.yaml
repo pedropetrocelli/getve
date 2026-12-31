@@ -1,0 +1,79 @@
+name: "getve"
+arch: "amd64"
+platform: "linux"
+version: "${GETVE_VERSION}"
+release: "1"
+section: "utils"
+priority: "optional"
+maintainer: "GetVe Contributors <noreply@github.com>"
+description: |
+  User-driven Linux application updater inspired by Obtainium.
+  GetVe tracks user-configured upstream sources (HTML pages, JSON manifests,
+  git forge releases, and direct URLs), verifies downloads, and lets users
+  download or install updates across Fedora, Debian/Ubuntu, Arch Linux, and
+  distro-agnostic AppImage environments.
+vendor: "GetVe"
+homepage: "https://github.com/pedropetrocelli/getve"
+# Distributed packages include getve-gui (linked with Slint 1.19.1, GPL-3.0-only).
+# Core engine (getve-core) and CLI (getve-cli) source are licensed GPL-3.0-or-later.
+license: "GPL-3.0-only"
+
+contents:
+  - src: ./target/release/getve
+    dst: /usr/bin/getve
+    file_info:
+      mode: 0755
+
+  - src: ./target/release/getve-gui
+    dst: /usr/bin/getve-gui
+    file_info:
+      mode: 0755
+
+  - src: ./packaging/systemd/getve-check.service
+    dst: /usr/lib/systemd/user/getve-check.service
+    file_info:
+      mode: 0644
+
+  - src: ./packaging/systemd/getve-check.timer
+    dst: /usr/lib/systemd/user/getve-check.timer
+    file_info:
+      mode: 0644
+
+  - src: ./packaging/desktop/getve.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.pedropetrocelli.getve.svg
+    file_info:
+      mode: 0644
+
+  - src: ./packaging/desktop/getve-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/io.github.pedropetrocelli.getve.png
+    file_info:
+      mode: 0644
+
+  - src: ./packaging/desktop/io.github.pedropetrocelli.getve.desktop
+    dst: /usr/share/applications/io.github.pedropetrocelli.getve.desktop
+    file_info:
+      mode: 0644
+
+  - src: ./LICENSE
+    dst: /usr/share/licenses/getve/LICENSE
+    file_info:
+      mode: 0644
+
+overrides:
+  rpm:
+    depends:
+      - fontconfig
+    recommends:
+      - polkit
+
+  deb:
+    depends:
+      - libfontconfig1
+    recommends:
+      - pkexec | policykit-1
+
+  archlinux:
+    depends:
+      - fontconfig
+    recommends:
+      - "polkit: privilege elevation prompt for native package installs"

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "ripgrep",
+  "name": "ripgrep",
+  "source_type": "git_forge",
+  "source_url": "https://github.com/BurntSushi/ripgrep",
+  "discovery": {
+    "forge_kind": "github",
+    "asset_regex": "x86_64-unknown-linux-musl\\.tar\\.gz$"
+  },
+  "verification": {
+    "allowed_domains": [
+      "github.com",
+      "api.github.com",
+      "objects.githubusercontent.com",
+      "release-assets.githubusercontent.com"
+    ],
+    "checksum_type": "sha256",
+    "checksum_url_template": "{download_url}.sha256"
+  },
+  "package": {
+    "format": "tarball"
+  }
+}
