@@ -85,4 +85,4 @@ GetVe is **100% free and open-source software forever**:
 - **Distributed GUI binaries (`getve-gui`, `.rpm`, `.deb`, `.pkg.tar.zst`, `.AppImage`):** Licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)**, due to the Slint GUI toolkit.
 - **Core engine (`getve-core`) and CLI (`getve-cli`) source code:** Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
 
-See [LICENSE](https://www.google.com/search?q=LICENSE) for the full GNU General Public License v3.0 text.
+See [LICENSE](LICENSE) for the full GNU General Public License v3.0 text.

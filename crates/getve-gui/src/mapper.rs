@@ -792,6 +792,40 @@ pub fn summary_to_row(summary: &AppSummary) -> AppRowData {
     summary_to_row_with_icon(summary, slint::Image::default(), false, false, "")
 }
 
+pub fn install_action_button(
+    status: &AppStatus,
+    capability: &InstallCapability,
+    installed_version: Option<&str>,
+) -> (String, bool) {
+    let requires_elevation = match capability {
+        InstallCapability::InstallableRootless => false,
+        InstallCapability::InstallableRequiresElevation { .. } => true,
+        InstallCapability::DownloadOnly { .. } => return (String::new(), false),
+    };
+    if matches!(status, AppStatus::DownloadOnly) {
+        return (String::new(), false);
+    }
+
+    let suffix = if requires_elevation { " (Root)" } else { "" };
+    let has_installed_version = installed_version.is_some_and(|v| !v.trim().is_empty());
+
+    let (verb, is_primary) = match status {
+        AppStatus::NotInstalled => ("Install", true),
+        AppStatus::UpdateAvailable => ("Update", true),
+        AppStatus::UpToDate | AppStatus::InstalledVersionUnknown => ("Reinstall", false),
+        AppStatus::Held | AppStatus::Unknown | AppStatus::Error => {
+            if has_installed_version {
+                ("Reinstall", false)
+            } else {
+                ("Install", false)
+            }
+        }
+        AppStatus::DownloadOnly => return (String::new(), false),
+    };
+
+    (format!("{verb}{suffix}"), is_primary)
+}
+
 pub fn summary_to_row_with_icon(
     summary: &AppSummary,
     icon: slint::Image,
@@ -799,11 +833,20 @@ pub fn summary_to_row_with_icon(
     show_group_header: bool,
     group_header: &str,
 ) -> AppRowData {
-    let (can_install, requires_elevation) = match &summary.capability {
-        InstallCapability::InstallableRootless => (true, false),
-        InstallCapability::InstallableRequiresElevation { .. } => (true, true),
-        InstallCapability::DownloadOnly { .. } => (false, false),
+    let (can_install, requires_elevation) = if summary.status == AppStatus::DownloadOnly {
+        (false, false)
+    } else {
+        match &summary.capability {
+            InstallCapability::InstallableRootless => (true, false),
+            InstallCapability::InstallableRequiresElevation { .. } => (true, true),
+            InstallCapability::DownloadOnly { .. } => (false, false),
+        }
     };
+    let (install_button_label, install_button_primary) = install_action_button(
+        &summary.status,
+        &summary.capability,
+        summary.installed_version.as_deref(),
+    );
 
     AppRowData {
         id: summary.id.clone().into(),
@@ -819,6 +862,8 @@ pub fn summary_to_row_with_icon(
         can_install,
         requires_elevation,
         has_update: summary.status == AppStatus::UpdateAvailable,
+        install_button_label: install_button_label.into(),
+        install_button_primary,
         icon,
         has_icon,
         monogram: monogram_for_name(&summary.name).into(),
@@ -3057,6 +3102,8 @@ mod tests {
         assert_eq!(row.status_label, "Installed (Version Unknown)");
         assert!(row.can_install);
         assert!(!row.has_update);
+        assert_eq!(row.install_button_label, "Reinstall");
+        assert!(!row.install_button_primary);
 
         let grouped = prepare_dashboard_rows(
             &[CachedAppEntry {
@@ -3072,5 +3119,294 @@ mod tests {
         assert_eq!(grouped.len(), 1);
         assert!(grouped[0].show_group_header);
         assert_eq!(grouped[0].group_header, "Installed (1)");
+    }
+
+    #[test]
+    fn summary_to_row_maps_state_aware_install_action_buttons() {
+        let make_summary = |status: AppStatus,
+                            capability: InstallCapability,
+                            installed_version: Option<&str>| {
+            AppSummary {
+                id: "test-app".to_string(),
+                name: "Test App".to_string(),
+                format: match &capability {
+                    InstallCapability::InstallableRootless => PackageFormat::Appimage,
+                    InstallCapability::InstallableRequiresElevation { .. } => PackageFormat::Rpm,
+                    InstallCapability::DownloadOnly { .. } => PackageFormat::Deb,
+                },
+                source_type: SourceType::GitForge,
+                capability,
+                installed_version: installed_version.map(str::to_string),
+                latest_version: Some("2.0.0".to_string()),
+                status,
+                last_error: None,
+                last_updated_at: None,
+                icon_path: None,
+                icon_candidates: Vec::new(),
+                auto_download: false,
+                latest_release_notes: None,
+                skipped_version: None,
+                hold_updates: false,
+                has_restore_point: false,
+                latest_restore_version: None,
+            }
+        };
+
+        let rootless = || InstallCapability::InstallableRootless;
+        let elevated = || InstallCapability::InstallableRequiresElevation {
+            manager: NativePackageManager::Dnf,
+        };
+        let download_only = || InstallCapability::DownloadOnly {
+            reason: "host lacks apt".to_string(),
+        };
+
+        let cases = [
+            // NotInstalled: actionable primary emerald button
+            (
+                AppStatus::NotInstalled,
+                rootless(),
+                None,
+                true,
+                false,
+                "Install",
+                true,
+            ),
+            (
+                AppStatus::NotInstalled,
+                elevated(),
+                None,
+                true,
+                true,
+                "Install (Root)",
+                true,
+            ),
+            // UpdateAvailable: actionable primary emerald button
+            (
+                AppStatus::UpdateAvailable,
+                rootless(),
+                Some("1.0.0"),
+                true,
+                false,
+                "Update",
+                true,
+            ),
+            (
+                AppStatus::UpdateAvailable,
+                elevated(),
+                Some("1.0.0"),
+                true,
+                true,
+                "Update (Root)",
+                true,
+            ),
+            // UpToDate: muted secondary Reinstall button (still clickable)
+            (
+                AppStatus::UpToDate,
+                rootless(),
+                Some("2.0.0"),
+                true,
+                false,
+                "Reinstall",
+                false,
+            ),
+            (
+                AppStatus::UpToDate,
+                elevated(),
+                Some("2.0.0"),
+                true,
+                true,
+                "Reinstall (Root)",
+                false,
+            ),
+            // InstalledVersionUnknown: muted secondary Reinstall button
+            (
+                AppStatus::InstalledVersionUnknown,
+                rootless(),
+                None,
+                true,
+                false,
+                "Reinstall",
+                false,
+            ),
+            (
+                AppStatus::InstalledVersionUnknown,
+                elevated(),
+                None,
+                true,
+                true,
+                "Reinstall (Root)",
+                false,
+            ),
+            // Paused (Held): non-primary, Reinstall if installed else Install
+            (
+                AppStatus::Held,
+                rootless(),
+                Some("1.0.0"),
+                true,
+                false,
+                "Reinstall",
+                false,
+            ),
+            (
+                AppStatus::Held,
+                elevated(),
+                Some("1.0.0"),
+                true,
+                true,
+                "Reinstall (Root)",
+                false,
+            ),
+            (
+                AppStatus::Held,
+                rootless(),
+                None,
+                true,
+                false,
+                "Install",
+                false,
+            ),
+            (
+                AppStatus::Held,
+                elevated(),
+                None,
+                true,
+                true,
+                "Install (Root)",
+                false,
+            ),
+            // NotChecked (Unknown): non-primary, Reinstall if installed else Install
+            (
+                AppStatus::Unknown,
+                rootless(),
+                None,
+                true,
+                false,
+                "Install",
+                false,
+            ),
+            (
+                AppStatus::Unknown,
+                elevated(),
+                None,
+                true,
+                true,
+                "Install (Root)",
+                false,
+            ),
+            (
+                AppStatus::Unknown,
+                rootless(),
+                Some("1.0.0"),
+                true,
+                false,
+                "Reinstall",
+                false,
+            ),
+            (
+                AppStatus::Unknown,
+                elevated(),
+                Some("1.0.0"),
+                true,
+                true,
+                "Reinstall (Root)",
+                false,
+            ),
+            // Error: non-primary, Reinstall if installed else Install
+            (
+                AppStatus::Error,
+                rootless(),
+                None,
+                true,
+                false,
+                "Install",
+                false,
+            ),
+            (
+                AppStatus::Error,
+                elevated(),
+                None,
+                true,
+                true,
+                "Install (Root)",
+                false,
+            ),
+            (
+                AppStatus::Error,
+                rootless(),
+                Some("1.0.0"),
+                true,
+                false,
+                "Reinstall",
+                false,
+            ),
+            (
+                AppStatus::Error,
+                elevated(),
+                Some("1.0.0"),
+                true,
+                true,
+                "Reinstall (Root)",
+                false,
+            ),
+            // DownloadOnly: install button hidden/disabled cleanly
+            (
+                AppStatus::DownloadOnly,
+                download_only(),
+                None,
+                false,
+                false,
+                "",
+                false,
+            ),
+            (
+                AppStatus::UpToDate,
+                download_only(),
+                None,
+                false,
+                false,
+                "",
+                false,
+            ),
+            (
+                AppStatus::DownloadOnly,
+                rootless(),
+                None,
+                false,
+                false,
+                "",
+                false,
+            ),
+        ];
+
+        for (
+            status,
+            capability,
+            installed_version,
+            expected_can_install,
+            expected_requires_elevation,
+            expected_label,
+            expected_primary,
+        ) in cases
+        {
+            let summary = make_summary(status.clone(), capability.clone(), installed_version);
+            let row = summary_to_row(&summary);
+            assert_eq!(
+                row.can_install, expected_can_install,
+                "can_install mismatch for status={status:?} capability={capability:?} installed={installed_version:?}"
+            );
+            assert_eq!(
+                row.requires_elevation, expected_requires_elevation,
+                "requires_elevation mismatch for status={status:?} capability={capability:?} installed={installed_version:?}"
+            );
+            assert_eq!(
+                row.install_button_label.as_str(),
+                expected_label,
+                "install_button_label mismatch for status={status:?} capability={capability:?} installed={installed_version:?}"
+            );
+            assert_eq!(
+                row.install_button_primary, expected_primary,
+                "install_button_primary mismatch for status={status:?} capability={capability:?} installed={installed_version:?}"
+            );
+        }
     }
 }

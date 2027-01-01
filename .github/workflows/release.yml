@@ -11,11 +11,18 @@ on:
         required: false
         type: string
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-and-package:
     name: Build & Package (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
     outputs:
@@ -43,7 +50,11 @@ jobs:
 
     steps:
       - name: Install container build and packaging dependencies
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
+          set -euo pipefail
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential \
@@ -59,7 +70,9 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install Rust stable toolchain
+        shell: bash
         run: |
+          set -euo pipefail
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
           echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
 
@@ -70,14 +83,16 @@ jobs:
 
       - name: Resolve and validate version
         id: resolve-version
+        shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           CARGO_VERSION="$(awk '
             /^\[workspace\.package\]/ { in_section=1; next }
             /^\[/ { in_section=0 }
-            in_section && /^version[[:space:]]*=/ {
-              gsub(/.*=[[:space:]]*"/, "")
+            in_section && /^version[ \t]*=/ {
+              gsub(/.*=[ \t]*"/, "")
               gsub(/".*/, "")
               print
               exit
@@ -89,13 +104,13 @@ jobs:
           fi
 
           SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.]+)?$'
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             GETVE_VERSION="${GITHUB_REF_NAME#v}"
             if [ "${GETVE_VERSION}" != "${CARGO_VERSION}" ]; then
               echo "error: tag version '${GETVE_VERSION}' does not match Cargo.toml version '${CARGO_VERSION}'" >&2
               exit 1
             fi
-          elif [ -n "${INPUT_VERSION}" ]; then
+          elif [ -n "${INPUT_VERSION:-}" ]; then
             if [[ "${INPUT_VERSION}" == *$'\n'* || "${INPUT_VERSION}" == *$'\r'* || ! "${INPUT_VERSION}" =~ ${SEMVER_RE} ]]; then
               echo "error: invalid input version '${INPUT_VERSION}' (must match ${SEMVER_RE})" >&2
               exit 1
@@ -115,17 +130,22 @@ jobs:
           echo "Resolved release version: ${GETVE_VERSION}"
 
       - name: Validate desktop entry and shell scripts
+        shell: bash
         run: |
+          set -euo pipefail
           desktop-file-validate packaging/desktop/io.github.pedropetrocelli.getve.desktop
           sh -n packaging/appimage/AppRun
           bash -n packaging/appimage/build-appimage.sh
 
       - name: Build and strip release binaries
+        shell: bash
         run: |
+          set -euo pipefail
           cargo build --release --locked --bin getve --bin getve-gui
           strip target/release/getve target/release/getve-gui
 
       - name: Install nfpm and appimagetool
+        shell: bash
         env:
           NFPM_VERSION: "2.49.2"
           NFPM_ASSET: ${{ matrix.nfpm_asset }}
@@ -134,6 +154,7 @@ jobs:
           APPIMAGETOOL_ASSET: ${{ matrix.appimagetool_asset }}
           APPIMAGETOOL_SHA256: ${{ matrix.appimagetool_sha256 }}
         run: |
+          set -euo pipefail
           curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${NFPM_ASSET}" \
             -o /tmp/nfpm.tar.gz
           printf '%s  %s\n' "${NFPM_SHA256}" /tmp/nfpm.tar.gz | sha256sum -c -
@@ -147,20 +168,24 @@ jobs:
           chmod 0755 /usr/local/bin/appimagetool
 
       - name: Build native multi-distro packages
+        shell: bash
         env:
           NFPM_ARCH: ${{ matrix.nfpm_arch }}
           TARGET_ARCH: ${{ matrix.arch }}
           DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           nfpm pkg --config packaging/nfpm.yaml --packager rpm --target "dist/getve-${GETVE_VERSION}-1.${TARGET_ARCH}.rpm"
           nfpm pkg --config packaging/nfpm.yaml --packager deb --target "dist/getve_${GETVE_VERSION}_${DEB_ARCH}.deb"
           nfpm pkg --config packaging/nfpm.yaml --packager archlinux --target "dist/getve-${GETVE_VERSION}-1-${TARGET_ARCH}.pkg.tar.zst"
 
       - name: Build and smoke-test AppImage
+        shell: bash
         env:
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
           ./packaging/appimage/build-appimage.sh \
             --version "${GETVE_VERSION}" \
             --arch "${TARGET_ARCH}" \
@@ -205,9 +230,11 @@ jobs:
           path: dist
 
       - name: Generate combined SHA256SUMS
+        shell: bash
         env:
           GETVE_VERSION: ${{ needs.build-and-package.outputs.version }}
         run: |
+          set -euo pipefail
           (
             cd dist
             sha256sum \

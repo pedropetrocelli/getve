@@ -176,12 +176,10 @@ component AppRowCard inherits SectionCard {
             spacing: 8px;
             alignment: start;
 
-            // Strict Track vs. Install decoupling: only show Install/Update when host supports it
+            // Strict Track vs. Install decoupling: only show Install/Update/Reinstall when host supports it
             if root.item.can-install: ActionButton {
-                text: root.item.has-update
-                    ? (root.item.requires-elevation ? "Update (Root)" : "Update")
-                    : (root.item.requires-elevation ? "Install (Root)" : "Install");
-                primary: true;
+                text: root.item.install-button-label;
+                primary: root.item.install-button-primary;
                 compact: true;
                 enabled: !root.busy;
                 clicked => { root.install-clicked(root.item.id); }
