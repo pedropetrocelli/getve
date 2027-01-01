@@ -1,18 +1,18 @@
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;packaging/desktop/getve.svg&quot; alt=&quot;GetVe logo&quot; width=&quot;96&quot; /&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="packaging/desktop/getve.svg" alt="GetVe logo" width="96" />
+</p>
 
-&lt;h1 align=&quot;center&quot;&gt;GetVe&lt;/h1&gt;
+<h1 align="center">GetVe</h1>
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;strong&gt;Obtainium-inspired, distro-agnostic Linux application updater — 100% free, local-first, and under your control.&lt;/strong&gt;
-&lt;/p&gt;
+<p align="center">
+  <strong>Obtainium-inspired, distro-agnostic Linux application updater — 100% free, local-first, and under your control.</strong>
+</p>
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;a href=&quot;LICENSE&quot;&gt;&lt;img alt=&quot;License: GPL-3.0&quot; src=&quot;https://img.shields.io/badge/license-GPL--3.0-10B981.svg&quot; /&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://github.com/pedropetrocelli/getve/releases&quot;&gt;&lt;img alt=&quot;GitHub Releases&quot; src=&quot;https://img.shields.io/github/v/release/pedropetrocelli/getve?color=10B981&quot; /&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://github.com/pedropetrocelli/getve-recipes&quot;&gt;&lt;img alt=&quot;Community Recipes&quot; src=&quot;https://img.shields.io/badge/recipes-244%2B%20verified-091315.svg&quot; /&gt;&lt;/a&gt;
-&lt;/p&gt;
+<p align="center">
+  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-10B981.svg" /></a>
+  <a href="https://github.com/pedropetrocelli/getve/releases"><img alt="GitHub Releases" src="https://img.shields.io/github/v/release/pedropetrocelli/getve?color=10B981" /></a>
+  <a href="https://github.com/pedropetrocelli/getve-recipes"><img alt="Community Recipes" src="https://img.shields.io/badge/verified%20recipes-10B981.svg" /></a>
+</p>
 
 ---
 
@@ -35,7 +35,7 @@ Many great Linux apps are published directly on GitHub, GitLab, Codeberg, or ven
 
 - **Native Rust + Slint Desktop GUI & CLI:** Fast, low-memory desktop interface (`getve-gui`) with Dark/Light/System themes, a 4-state system tray icon, optional autostart, desktop notifications, and a full-featured CLI (`getve`).
 - **Four Declarative Source Providers:** Track releases from GitHub/GitLab/Codeberg (`git_forge`), JSON APIs (`json_manifest`), vendor download pages (`html_page`), or direct links (`direct_url`).
-- **Optional On-Demand Community Catalog:** Browse and import 244+ verified recipes from [`pedropetrocelli/getve-recipes`](https://github.com/pedropetrocelli/getve-recipes) whenever you click **From Repo**—or disable/point it to your own static `index.json`.
+- **Optional On-Demand Community Catalog:** Browse and import any of the verified recipes from [`pedropetrocelli/getve-recipes`](https://github.com/pedropetrocelli/getve-recipes) whenever you click **From Repo**—or disable/point it to your own static `index.json`.
 - **Release Notes, Pause & Skip:** Preview upstream release notes before upgrading, pause updates per app, or skip a specific version.
 - **User-Space Restore Points & Rollback:** Automatically retains previous versions of `.AppImage` and tarball installs so you can roll back cleanly (`getve rollback <app-id>` or one click in the GUI).
 - **Portable Configs & Full Backups:** Export single recipes to share safely (stripped of local paths), or export/import a full settings + app backup when migrating machines (with automation safely reset to Off on import).
