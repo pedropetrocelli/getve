@@ -9,21 +9,21 @@ export component StatusBadge inherits Rectangle {
     border-width: 1px;
 
     background: (status-key == "update_available" || status-key == "installable") ? Theme.status-update-bg
-        : status-key == "up_to_date" ? Theme.status-uptodate-bg
+        : (status-key == "up_to_date" || status-key == "installed_version_unknown") ? Theme.status-uptodate-bg
         : status-key == "download_only" ? Theme.status-download-bg
         : (status-key == "paused" || status-key == "held") ? Theme.status-neutral-bg
         : status-key == "error" ? Theme.danger-bg
         : Theme.status-neutral-bg;
 
     border-color: (status-key == "update_available" || status-key == "installable") ? Theme.status-update-fg.with-alpha(0.35)
-        : status-key == "up_to_date" ? Theme.status-uptodate-fg.with-alpha(0.28)
+        : (status-key == "up_to_date" || status-key == "installed_version_unknown") ? Theme.status-uptodate-fg.with-alpha(0.28)
         : status-key == "download_only" ? Theme.status-download-fg.with-alpha(0.35)
         : (status-key == "paused" || status-key == "held") ? Theme.status-neutral-fg.with-alpha(0.32)
         : status-key == "error" ? Theme.danger.with-alpha(0.38)
         : Theme.border-subtle;
 
     private property <color> fg: (status-key == "update_available" || status-key == "installable") ? Theme.status-update-fg
-        : status-key == "up_to_date" ? Theme.status-uptodate-fg
+        : (status-key == "up_to_date" || status-key == "installed_version_unknown") ? Theme.status-uptodate-fg
         : status-key == "download_only" ? Theme.status-download-fg
         : (status-key == "paused" || status-key == "held") ? Theme.status-neutral-fg
         : status-key == "error" ? Theme.danger

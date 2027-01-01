@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
 VERSION=""
+TARGET_ARCH=""
 BIN_DIR="${REPO_ROOT}/target/release"
 OUTPUT_DIR="${REPO_ROOT}/dist"
 APPIMAGETOOL=""
@@ -13,10 +14,11 @@ usage() {
     cat <<'EOF'
 Usage: build-appimage.sh [OPTIONS]
 
-Build GetVe-<version>-x86_64.AppImage using appimagetool.
+Build GetVe-<version>-<arch>.AppImage using appimagetool.
 
 Options:
   --version <ver>       Package version (defaults to workspace version in Cargo.toml)
+  --arch <arch>         Target architecture: x86_64 or aarch64 (default: host uname -m)
   --bin-dir <dir>       Directory containing getve and getve-gui binaries (default: target/release)
   --output-dir <dir>    Output directory for the AppImage (default: dist)
   --appimagetool <path> Path to appimagetool executable (default: lookup on PATH)
@@ -28,6 +30,10 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
             VERSION="${2:?missing value for --version}"
+            shift 2
+            ;;
+        --arch)
+            TARGET_ARCH="${2:?missing value for --arch}"
             shift 2
             ;;
         --bin-dir)
@@ -71,6 +77,23 @@ if [ -z "${VERSION}" ]; then
     echo "error: could not determine version from Cargo.toml; pass --version" >&2
     exit 1
 fi
+
+if [ -z "${TARGET_ARCH}" ]; then
+    TARGET_ARCH="$(uname -m)"
+fi
+
+case "${TARGET_ARCH}" in
+    x86_64|amd64)
+        TARGET_ARCH="x86_64"
+        ;;
+    aarch64|arm64)
+        TARGET_ARCH="aarch64"
+        ;;
+    *)
+        echo "error: unsupported architecture '${TARGET_ARCH}' (expected x86_64 or aarch64)" >&2
+        exit 1
+        ;;
+esac
 
 if [ -z "${APPIMAGETOOL}" ]; then
     APPIMAGETOOL="$(command -v appimagetool || true)"
@@ -116,9 +139,9 @@ ln -s "io.github.pedropetrocelli.getve.png" "${APPDIR}/.DirIcon"
 install -Dm644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/licenses/getve/LICENSE"
 
 mkdir -p "${OUTPUT_DIR}"
-OUTPUT_PATH="${OUTPUT_DIR}/GetVe-${VERSION}-x86_64.AppImage"
+OUTPUT_PATH="${OUTPUT_DIR}/GetVe-${VERSION}-${TARGET_ARCH}.AppImage"
 
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL}" --no-appstream "${APPDIR}" "${OUTPUT_PATH}"
+ARCH="${TARGET_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL}" --no-appstream "${APPDIR}" "${OUTPUT_PATH}"
 chmod 0755 "${OUTPUT_PATH}"
 
 echo "Built ${OUTPUT_PATH}"

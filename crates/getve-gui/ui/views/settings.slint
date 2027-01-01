@@ -133,6 +133,9 @@ export component SettingsView inherits Rectangle {
     callback auto-install-mode-changed(int);
     callback save-catalog-url-clicked(string);
     callback reset-catalog-url-clicked();
+    callback browse-default-appimage-dir-clicked();
+    callback save-default-appimage-dir-clicked(string);
+    callback reset-default-appimage-dir-clicked();
     callback export-full-backup-clicked();
     callback import-full-backup-clicked();
 
@@ -578,6 +581,72 @@ export component SettingsView inherits Rectangle {
                             selected(value) => {
                                 root.settings.auto-install-mode-index = self.current-index;
                                 root.auto-install-mode-changed(self.current-index);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 5b: AppImage Storage (Global Default Directory)
+            SectionCard {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: 12px;
+
+                    Text {
+                        text: "AppImage Storage";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-heading;
+                        font-weight: 600;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        SettingsFieldLabel {
+                            label: "Default AppImage Directory";
+                            tooltip: "Directory where GetVe installs and updates AppImages when an app has no custom per-app Install Location. Defaults to ~/Applications. Must be a user-owned folder inside $HOME.";
+                            hover-changed(h, t, x, y, ah) => { root.handle-tooltip-hover(h, t, x, y, ah); }
+                        }
+
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            height: Theme.input-height;
+                            placeholder-text: "~/Applications (default)";
+                            text <=> root.settings.default-appimage-dir;
+                        }
+
+                        ActionButton {
+                            height: Theme.input-height;
+                            text: "Browse…";
+                            enabled: !root.busy;
+                            clicked => {
+                                root.browse-default-appimage-dir-clicked();
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        ActionButton {
+                            text: "Save Directory";
+                            primary: true;
+                            compact: true;
+                            enabled: !root.busy;
+                            clicked => {
+                                root.save-default-appimage-dir-clicked(root.settings.default-appimage-dir);
+                            }
+                        }
+
+                        ActionButton {
+                            text: "Reset to Default";
+                            compact: true;
+                            enabled: !root.busy && root.settings.default-appimage-dir != "";
+                            clicked => {
+                                root.reset-default-appimage-dir-clicked();
                             }
                         }
                     }

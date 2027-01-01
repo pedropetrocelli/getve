@@ -1,5 +1,5 @@
 name: "getve"
-arch: "amd64"
+arch: "${NFPM_ARCH}"
 platform: "linux"
 version: "${GETVE_VERSION}"
 release: "1"

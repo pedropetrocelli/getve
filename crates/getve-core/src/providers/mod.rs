@@ -1,3 +1,4 @@
+pub mod apt_repo;
 pub mod direct_url;
 pub mod git_forge;
 pub mod html_page;
@@ -49,6 +50,7 @@ pub async fn discover_latest(
         SourceType::JsonManifest => json_manifest::discover(app, client).await?,
         SourceType::GitForge => git_forge::discover(app, client).await?,
         SourceType::DirectUrl => direct_url::discover(app, client).await?,
+        SourceType::AptRepo => apt_repo::discover(app, client).await?,
     };
 
     // Always validate that the final download URL is within allowed_domains.

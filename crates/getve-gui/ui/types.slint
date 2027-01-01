@@ -27,9 +27,10 @@ export struct AppRowData {
 
 export struct AppFormData {
     is-edit: bool,
+    advanced-mode: bool,
     id: string,
     name: string,
-    // 0 = git_forge, 1 = json_manifest, 2 = html_page, 3 = direct_url
+    // 0 = git_forge, 1 = json_manifest, 2 = html_page, 3 = direct_url, 4 = apt_repo
     source-type-index: int,
     source-url: string,
     follow-redirects: bool,
@@ -37,8 +38,6 @@ export struct AppFormData {
     // 0 = auto, 1 = github, 2 = gitlab, 3 = gitea, 4 = forgejo, 5 = codeberg
     forge-kind-index: int,
     include-prereleases: bool,
-    // 0 = AppImage, 1 = RPM, 2 = DEB, 3 = ArchPkg, 4 = Flatpak, 5 = Tarball, 6 = Custom
-    asset-preset-index: int,
     asset-regex: string,
     link-css-selector: string,
     link-regex: string,
@@ -49,7 +48,9 @@ export struct AppFormData {
     download-url-jsonpath: string,
     json-filter: string,
     release-notes-jsonpath: string,
-    // 0 = semver_desc, 1 = page_order, 2 = lexicographical_desc
+    apt-package-name: string,
+    apt-architecture: string,
+    // 0 = semver_desc ("Newest Version (Recommended)"), 1 = page_order ("Order Listed on Page"), 2 = lexicographical_desc ("Alphabetical (Z → A)")
     sort-by-index: int,
     allowed-domains-text: string,
     // 0 = none, 1 = sha256, 2 = sha512
@@ -63,6 +64,10 @@ export struct AppFormData {
     installed-package-name: string,
     track-only: bool,
     download-dir: string,
+    // Strictly local per-app install path & optional adopted version (stored in state.json only)
+    install-path: string,
+    adopted-version: string,
+    show-adopted-version-input: bool,
     show-all-discovery-fields: bool,
     auto-download: bool,
 }
@@ -127,6 +132,24 @@ export struct CatalogRecipeRowData {
     is-installable: bool,
     already-tracked: bool,
     selected: bool,
+    detected-local-path: string,
+}
+
+export struct ScannedAppRowData {
+    name: string,
+    package-name: string,
+    version: string,
+    format-label: string,
+    has-system-repo: bool,
+    repo-status-key: string,
+    repo-status-label: string,
+    source-origin: string,
+    matched-recipe-id: string,
+    matched-recipe-name: string,
+    has-catalog-match: bool,
+    already-tracked: bool,
+    can-select: bool,
+    selected: bool,
 }
 
 export struct SettingsData {
@@ -165,4 +188,5 @@ export struct SettingsData {
     auto-download-mode-index: int,
     // 0 = None, 1 = Non-Admin Only, 2 = All (prompts for password)
     auto-install-mode-index: int,
+    default-appimage-dir: string,
 }

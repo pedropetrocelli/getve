@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::config::{AppConfig, ChecksumType};
+use crate::config::{AppConfig, ChecksumType, SourceType};
 use crate::error::{GetVeError, Result};
 use crate::http::{MAX_CHECKSUM_BYTES, PinnedHttpClient};
 use crate::providers::{ExpectedChecksum, ReleaseCandidate};
@@ -42,6 +42,28 @@ pub fn expected_hex_len(algorithm: ChecksumType) -> Option<usize> {
     }
 }
 
+/// Determines the effective checksum algorithm for `candidate`.
+/// For `apt_repo` sources, automatically uses an inline SHA-256 or SHA-512
+/// digest extracted from the Debian `Packages` stanza even when `checksum_type`
+/// was left at the default `none`.
+pub fn effective_checksum_type(app: &AppConfig, candidate: &ReleaseCandidate) -> ChecksumType {
+    if app.verification.checksum_type != ChecksumType::None {
+        return app.verification.checksum_type;
+    }
+    if app.source_type == SourceType::AptRepo
+        && let Some(ExpectedChecksum::Inline(raw)) = &candidate.expected_checksum
+    {
+        let trimmed = raw.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return ChecksumType::Sha256;
+        }
+        if trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return ChecksumType::Sha512;
+        }
+    }
+    ChecksumType::None
+}
+
 /// Resolves the expected hex checksum string (fetching a remote checksum manifest
 /// through `PinnedHttpClient` if `checksum_url_template` was used).
 pub async fn resolve_expected_digest(
@@ -49,7 +71,7 @@ pub async fn resolve_expected_digest(
     candidate: &ReleaseCandidate,
     client: &PinnedHttpClient,
 ) -> Result<Option<String>> {
-    let algorithm = app.verification.checksum_type;
+    let algorithm = effective_checksum_type(app, candidate);
     if algorithm == ChecksumType::None {
         return Ok(None);
     }
@@ -119,7 +141,7 @@ pub async fn verify_downloaded_file(
     file_path: &Path,
     client: &PinnedHttpClient,
 ) -> Result<VerificationStatus> {
-    let algorithm = app.verification.checksum_type;
+    let algorithm = effective_checksum_type(app, candidate);
     if algorithm == ChecksumType::None {
         return Ok(VerificationStatus::Skipped);
     }

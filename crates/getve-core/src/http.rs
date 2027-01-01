@@ -24,6 +24,14 @@ pub const MAX_CHECKSUM_BYTES: usize = 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
+pub struct HttpBytesResponse {
+    pub final_url: Url,
+    pub status: StatusCode,
+    pub bytes: Vec<u8>,
+    pub redirect_trace: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct HttpTextResponse {
     pub final_url: Url,
     pub status: StatusCode,
@@ -173,12 +181,42 @@ impl PinnedHttpClient {
     fn build_no_redirect_client(&self) -> Result<Client> {
         let mut default_headers = HeaderMap::new();
         default_headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
-        Ok(Client::builder()
+        #[allow(unused_mut)]
+        let mut builder = Client::builder()
             .default_headers(default_headers)
             .redirect(redirect::Policy::none())
             .connect_timeout(self.connect_timeout)
-            .timeout(self.request_timeout)
-            .build()?)
+            .timeout(self.request_timeout);
+
+        // In unit tests against local loopback mock servers, bypass any inherited
+        // HTTP_PROXY/HTTPS_PROXY environment variables so 127.0.0.1 traffic stays local.
+        #[cfg(test)]
+        if self.allowed_domains.iter().all(|d| is_loopback_host(d)) {
+            builder = builder.no_proxy();
+        }
+
+        // Debug/test-only CA trust hook for loopback TLS integration tests.
+        // Compiled out completely in release builds, and strictly restricted to
+        // loopback-only `allowed_domains` so it can never trust a custom CA for
+        // external hosts. Never disables certificate verification or HTTPS-only.
+        #[cfg(debug_assertions)]
+        if let Some(ca_path) = std::env::var_os("GETVE_TEST_CA_CERT")
+            && !ca_path.is_empty()
+            && self.allowed_domains.iter().all(|d| is_loopback_host(d))
+        {
+            let pem = std::fs::read(&ca_path).map_err(|e| {
+                GetVeError::ConfigInvalid(format!(
+                    "failed to read GETVE_TEST_CA_CERT '{}': {e}",
+                    Path::new(&ca_path).display()
+                ))
+            })?;
+            let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| {
+                GetVeError::ConfigInvalid(format!("invalid PEM in GETVE_TEST_CA_CERT: {e}"))
+            })?;
+            builder = builder.add_root_certificate(cert);
+        }
+
+        Ok(builder.build()?)
     }
 
     /// Sends a request while manually following redirects so that:
@@ -256,8 +294,12 @@ impl PinnedHttpClient {
         self.get_text_limited(url, MAX_HTML_OR_JSON_BYTES).await
     }
 
-    /// Fetches text content while enforcing an upper bound on response size in bytes.
-    pub async fn get_text_limited(&self, url: &Url, max_bytes: usize) -> Result<HttpTextResponse> {
+    /// Fetches raw response bytes while enforcing an upper bound on response size in bytes.
+    pub async fn get_bytes_limited(
+        &self,
+        url: &Url,
+        max_bytes: usize,
+    ) -> Result<HttpBytesResponse> {
         let (resp, final_url, redirect_trace) =
             self.send_with_redirects(Method::GET, url, false).await?;
         let status = resp.status();
@@ -283,17 +325,29 @@ impl PinnedHttpClient {
             buf.extend_from_slice(&chunk);
         }
 
-        let body = String::from_utf8(buf).map_err(|e| {
+        Ok(HttpBytesResponse {
+            final_url,
+            status,
+            bytes: buf,
+            redirect_trace,
+        })
+    }
+
+    /// Fetches text content while enforcing an upper bound on response size in bytes.
+    pub async fn get_text_limited(&self, url: &Url, max_bytes: usize) -> Result<HttpTextResponse> {
+        let resp = self.get_bytes_limited(url, max_bytes).await?;
+        let body = String::from_utf8(resp.bytes).map_err(|e| {
             GetVeError::ConfigInvalid(format!(
-                "response from '{final_url}' is not valid UTF-8: {e}"
+                "response from '{}' is not valid UTF-8: {e}",
+                resp.final_url
             ))
         })?;
 
         Ok(HttpTextResponse {
-            final_url,
-            status,
+            final_url: resp.final_url,
+            status: resp.status,
             body,
-            redirect_trace,
+            redirect_trace: resp.redirect_trace,
         })
     }
 
@@ -388,6 +442,11 @@ impl PinnedHttpClient {
             redirect_trace,
         })
     }
+}
+
+#[cfg(any(test, debug_assertions))]
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 fn origin_key(url: &Url) -> (String, String, Option<u16>) {

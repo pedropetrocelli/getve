@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 getve-core = { path = "../getve-core" }
+image.workspace = true
 ksni.workspace = true
 rfd.workspace = true
 serde_json.workspace = true

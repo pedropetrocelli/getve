@@ -11,9 +11,9 @@ use getve_core::{
     AppAutomationAction, AppConfig, AutomationExecutionContext, BackupImportOptions,
     CURRENT_SCHEMA_VERSION, CatalogFilter, CheckInterval, ChecksumType, DbusNotifier,
     DiscoveryConfig, ElevationMethod, ExportOptions, ForgeKind, GetVeService, InstallCapability,
-    NotificationOutcome, PackageConfig, PackageFormat, RealSystemctl, SortBy, SourceType,
-    VerificationConfig, apply_check_interval, disable_timer, enable_timer, filter_catalog_recipes,
-    install_timer, timer_status, uninstall_timer,
+    NotificationOutcome, PackageConfig, PackageFormat, RealSystemctl, ScanFilter, SortBy,
+    SourceType, VerificationConfig, apply_check_interval, disable_timer, enable_timer,
+    filter_catalog_recipes, filter_scanned_apps, install_timer, timer_status, uninstall_timer,
 };
 
 #[derive(Debug, Parser)]
@@ -33,7 +33,7 @@ enum Commands {
     Add(Box<AddArgs>),
 
     /// Edit an existing tracked application via flags or $EDITOR
-    Edit(EditArgs),
+    Edit(Box<EditArgs>),
 
     /// Remove a tracked application configuration
     Remove {
@@ -127,6 +127,19 @@ enum Commands {
     Catalog {
         #[command(subcommand)]
         action: CatalogAction,
+    },
+
+    /// Scan installed native packages and user-space AppImages locally (read-only, user-triggered)
+    Scan {
+        /// Show only apps without a configured system repository (local/foreign/AppImage)
+        #[arg(long)]
+        unlinked_only: bool,
+        /// Show only apps that match a recipe in the community catalog
+        #[arg(long)]
+        catalog_only: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
 
     /// Export or import a full GetVe migration backup (settings, apps, and local preferences)
@@ -293,6 +306,7 @@ enum CliSourceType {
     JsonManifest,
     HtmlPage,
     DirectUrl,
+    AptRepo,
 }
 
 impl From<CliSourceType> for SourceType {
@@ -302,6 +316,7 @@ impl From<CliSourceType> for SourceType {
             CliSourceType::JsonManifest => Self::JsonManifest,
             CliSourceType::HtmlPage => Self::HtmlPage,
             CliSourceType::DirectUrl => Self::DirectUrl,
+            CliSourceType::AptRepo => Self::AptRepo,
         }
     }
 }
@@ -460,6 +475,14 @@ struct AddArgs {
     #[arg(long)]
     release_notes_jsonpath: Option<String>,
 
+    /// Exact Debian Package: stanza name to match (apt_repo)
+    #[arg(long)]
+    apt_package_name: Option<String>,
+
+    /// Optional Debian Architecture: filter (e.g. amd64, arm64, all) for apt_repo
+    #[arg(long)]
+    apt_architecture: Option<String>,
+
     /// Candidate sort order
     #[arg(long, value_enum, default_value_t = CliSortBy::SemverDesc)]
     sort_by: CliSortBy,
@@ -536,6 +559,12 @@ struct EditArgs {
     #[arg(long)]
     version_regex: Option<String>,
 
+    #[arg(long)]
+    apt_package_name: Option<String>,
+
+    #[arg(long)]
+    apt_architecture: Option<String>,
+
     #[arg(long, value_enum)]
     checksum_type: Option<CliChecksumType>,
 
@@ -560,6 +589,8 @@ impl EditArgs {
             || self.link_css.is_some()
             || self.link_regex.is_some()
             || self.version_regex.is_some()
+            || self.apt_package_name.is_some()
+            || self.apt_architecture.is_some()
             || self.checksum_type.is_some()
             || self.checksum_url_template.is_some()
             || !self.allowed_domains.is_empty()
@@ -575,7 +606,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Add(args) => cmd_add(&service, *args),
-        Commands::Edit(args) => cmd_edit(&service, args),
+        Commands::Edit(args) => cmd_edit(&service, *args),
         Commands::Remove { id, purge_state } => {
             service.remove_app(&id, purge_state)?;
             println!("Removed app '{id}'.");
@@ -604,6 +635,11 @@ async fn main() -> Result<()> {
         } => cmd_export(&service, &ids, output.as_deref(), portable),
         Commands::Import { file, overwrite } => cmd_import(&service, &file, overwrite),
         Commands::Catalog { action } => cmd_catalog(&service, action).await,
+        Commands::Scan {
+            unlinked_only,
+            catalog_only,
+            json,
+        } => cmd_scan(&service, unlinked_only, catalog_only, json).await,
         Commands::Backup { action } => cmd_backup(&service, action),
         Commands::Rollback { id, json } => cmd_rollback(&service, &id, json),
     }
@@ -661,6 +697,8 @@ fn cmd_add(service: &GetVeService, args: AddArgs) -> Result<()> {
                 download_url_jsonpath: args.download_url_jsonpath,
                 json_filter: args.json_filter,
                 release_notes_jsonpath: args.release_notes_jsonpath,
+                apt_package_name: args.apt_package_name,
+                apt_architecture: args.apt_architecture,
                 sort_by: args.sort_by.into(),
             },
             verification: VerificationConfig {
@@ -712,6 +750,12 @@ fn cmd_edit(service: &GetVeService, args: EditArgs) -> Result<()> {
         }
         if let Some(v) = args.version_regex {
             app.discovery.version_regex = Some(v);
+        }
+        if let Some(v) = args.apt_package_name {
+            app.discovery.apt_package_name = Some(v);
+        }
+        if let Some(v) = args.apt_architecture {
+            app.discovery.apt_architecture = Some(v);
         }
         if let Some(v) = args.checksum_type {
             app.verification.checksum_type = v.into();
@@ -1124,6 +1168,12 @@ async fn cmd_install(service: &GetVeService, id: &str, dry_run: bool) -> Result<
         for p in &plan.target_paths {
             println!("    - {}", p.display());
         }
+        if let Some(preserved) = &plan.preserved_desktop_entry {
+            println!(
+                "  Desktop:      preserving existing entry {}",
+                preserved.display()
+            );
+        }
     }
 
     if dry_run {
@@ -1331,6 +1381,103 @@ async fn cmd_catalog(service: &GetVeService, action: CatalogAction) -> Result<()
     Ok(())
 }
 
+async fn cmd_scan(
+    service: &GetVeService,
+    unlinked_only: bool,
+    catalog_only: bool,
+    json: bool,
+) -> Result<()> {
+    let catalog = match service.fetch_recipe_catalog().await {
+        Ok(index) => Some(index),
+        Err(err) if catalog_only => return Err(err.into()),
+        Err(err) => {
+            if !json {
+                eprintln!(
+                    "Note: recipe catalog unavailable ({err}); showing local scan without catalog matches."
+                );
+            }
+            None
+        }
+    };
+
+    let scanned = service.scan_installed_apps(catalog.as_ref())?;
+    let filtered = filter_scanned_apps(
+        &scanned,
+        &ScanFilter {
+            unlinked_only,
+            catalog_only,
+        },
+    );
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&filtered)?);
+        return Ok(());
+    }
+
+    let matched_count = filtered
+        .iter()
+        .filter(|app| app.matched_recipe_id.is_some())
+        .count();
+
+    println!(
+        "Host: {} · Scanned {} app(s), showing {} ({} catalog match(es))",
+        service.host().distro_name,
+        scanned.len(),
+        filtered.len(),
+        matched_count
+    );
+
+    if filtered.is_empty() {
+        println!("No installed apps matched the requested filters.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<24} {:<24} {:<14} {:<9} {:<26} CATALOG RECIPE",
+        "NAME", "PACKAGE", "VERSION", "FORMAT", "REPO STATUS"
+    );
+    println!("{}", "-".repeat(126));
+    for app in &filtered {
+        let repo_status = if app.has_system_repo {
+            format!("System ({})", app.source_origin)
+        } else {
+            format!("Local ({})", app.source_origin)
+        };
+        let recipe_col = match (&app.matched_recipe_id, app.already_tracked) {
+            (Some(id), true) => format!("{id} [tracked]"),
+            (Some(id), false) => id.clone(),
+            (None, true) => "- [tracked]".to_string(),
+            (None, false) => "-".to_string(),
+        };
+        let version = if app.version.is_empty() {
+            "-"
+        } else {
+            app.version.as_str()
+        };
+        println!(
+            "{:<24} {:<24} {:<14} {:<9} {:<26} {}",
+            truncate(&app.name, 24),
+            truncate(&app.package_name, 24),
+            truncate(version, 14),
+            app.format,
+            truncate(&repo_status, 26),
+            recipe_col
+        );
+    }
+
+    let importable_count = filtered
+        .iter()
+        .filter(|app| app.matched_recipe_id.is_some() && !app.already_tracked)
+        .count();
+    if importable_count > 0 {
+        println!(
+            "\nTip: Run `getve catalog import <recipe-id>` to track any matched app ({importable_count} untracked match(es))."
+        );
+    }
+
+    Ok(())
+}
+
 fn cmd_backup(service: &GetVeService, action: BackupAction) -> Result<()> {
     match action {
         BackupAction::Export { file } => {
@@ -1435,8 +1582,9 @@ fn prompt_optional(prompt: &str) -> Result<Option<String>> {
 fn prompt_new_app() -> Result<AppConfig> {
     println!("Add a new tracked app (leave optional fields blank):");
     let name = prompt_line("Display name: ")?;
-    let source_type_str =
-        prompt_line("Source type [git_forge | json_manifest | html_page | direct_url]: ")?;
+    let source_type_str = prompt_line(
+        "Source type [git_forge | json_manifest | html_page | direct_url | apt_repo]: ",
+    )?;
     let source_type: SourceType =
         serde_json::from_value(serde_json::Value::String(source_type_str))
             .context("invalid source type")?;
@@ -1464,6 +1612,11 @@ fn prompt_new_app() -> Result<AppConfig> {
         SourceType::DirectUrl => {
             discovery.version_regex = prompt_optional("Optional version regex: ")?;
         }
+        SourceType::AptRepo => {
+            discovery.apt_package_name = prompt_optional("APT Package name (required): ")?;
+            discovery.apt_architecture =
+                prompt_optional("Optional APT architecture (e.g. amd64, arm64, all): ")?;
+        }
     }
 
     let cs_str = prompt_line("Checksum type [none | sha256 | sha512] (default none): ")?;
@@ -1473,12 +1626,13 @@ fn prompt_new_app() -> Result<AppConfig> {
         serde_json::from_value(serde_json::Value::String(cs_str))
             .context("invalid checksum type")?
     };
-    let checksum_url_template =
-        if checksum_type != ChecksumType::None && source_type != SourceType::JsonManifest {
-            prompt_optional("Checksum URL template (e.g. {download_url}.sha256): ")?
-        } else {
-            None
-        };
+    let checksum_url_template = if checksum_type != ChecksumType::None
+        && !matches!(source_type, SourceType::JsonManifest | SourceType::AptRepo)
+    {
+        prompt_optional("Checksum URL template (e.g. {download_url}.sha256): ")?
+    } else {
+        None
+    };
     let checksum_jsonpath =
         if checksum_type != ChecksumType::None && source_type == SourceType::JsonManifest {
             prompt_optional("Checksum JSONPath: ")?

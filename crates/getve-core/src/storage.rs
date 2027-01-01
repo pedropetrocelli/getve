@@ -155,6 +155,11 @@ pub struct AppState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_path: Option<PathBuf>,
 
+    /// Strictly local per-app install target path (directory or adopted `.AppImage` file).
+    /// Stored exclusively in local `state.json` — never exported in recipes or carried across backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_path: Option<PathBuf>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_downloaded_version: Option<String>,
 
@@ -389,8 +394,17 @@ impl Storage {
     }
 
     pub fn save_settings(&self, settings: &UserSettings) -> Result<()> {
-        settings.validate()?;
-        let body = serde_json::to_string_pretty(settings)?;
+        settings.validate_with_home(&self.paths.home_dir)?;
+        let mut normalized = settings.clone();
+        if let Some(dir) = &normalized.default_appimage_dir {
+            let expanded = crate::installer::validate_safe_user_dir(
+                dir,
+                &self.paths.home_dir,
+                "default_appimage_dir",
+            )?;
+            normalized.default_appimage_dir = Some(expanded);
+        }
+        let body = serde_json::to_string_pretty(&normalized)?;
         atomic_write(&self.paths.settings_path(), body.as_bytes())
     }
 }

@@ -12,20 +12,27 @@ use crate::backup::{
     BackupImportOptions, FullBackup, FullBackupImportReport, export_full_backup,
     export_full_backup_json, import_full_backup,
 };
-use crate::catalog::RecipeCatalogIndex;
+use crate::catalog::{
+    CatalogRecipeEntry, RecipeCatalogIndex, detect_existing_known_appimage_excluding,
+    match_scanned_apps_with_catalog,
+};
 use crate::config::{
     AppConfig, CURRENT_SCHEMA_VERSION, ChecksumType, DiscoveryConfig, ExportOptions, ForgeKind,
     PackageConfig, PackageFormat, SourceType, VerificationConfig, format_export_json_with_options,
     parse_import_json,
 };
 use crate::error::{GetVeError, Result};
-use crate::host::{HostCapabilities, InstallCapability};
+use crate::host::{
+    HostCapabilities, InstallCapability, ScannedApp, detect_appimage_version,
+    is_regular_file_no_symlink,
+};
 use crate::http::PinnedHttpClient;
-use crate::icons::resolve_app_icon;
+use crate::icons::resolve_app_icon_candidates_with_install_path;
 use crate::installer::{
     DownloadArtifact, ElevationMethod, InstallOutcome, InstallPlan, RollbackOutcome,
-    build_install_plan, download_and_verify, execute_install, execute_rollback,
-    prune_restore_points, validate_restore_point_path,
+    build_install_plan_with_paths, download_and_verify, execute_install, execute_rollback,
+    expand_tilde_path, prune_restore_points, validate_restore_point_path, validate_safe_user_dir,
+    validate_safe_user_install_path,
 };
 use crate::notify::{
     NotificationOutcome, Notifier, UpdateNotice, UpdateNoticeState, build_update_notification,
@@ -42,6 +49,7 @@ pub enum AppStatus {
     UpdateAvailable,
     UpToDate,
     NotInstalled,
+    InstalledVersionUnknown,
     DownloadOnly,
     Held,
     Unknown,
@@ -54,6 +62,7 @@ impl fmt::Display for AppStatus {
             Self::UpdateAvailable => write!(f, "Update Available"),
             Self::UpToDate => write!(f, "Up to Date"),
             Self::NotInstalled => write!(f, "Not Installed"),
+            Self::InstalledVersionUnknown => write!(f, "Installed (Version Unknown)"),
             Self::DownloadOnly => write!(f, "Download Only"),
             Self::Held => write!(f, "Held"),
             Self::Unknown => write!(f, "Not Checked"),
@@ -77,6 +86,8 @@ pub struct AppSummary {
     pub last_updated_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub icon_candidates: Vec<PathBuf>,
     #[serde(default)]
     pub auto_download: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +174,9 @@ pub struct AppAutomationResult {
     pub app_name: String,
     pub action: AppAutomationAction,
 }
+
+/// Return tuple `(imported_apps, adopted_appimage_paths)` for catalog/scan imports.
+pub type CatalogImportResult = (Vec<AppConfig>, Vec<(String, PathBuf)>);
 
 /// Aggregate result of running update automation after a check pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -276,6 +290,83 @@ impl GetVeService {
         let _ = self.get_app_internal(id)?;
         let state = self.storage.load_state()?;
         Ok(state.apps.get(id).is_some_and(|s| s.auto_download))
+    }
+
+    pub fn get_app_state(&self, id: &str) -> Result<Option<AppState>> {
+        let _ = self.get_app_internal(id)?;
+        let state = self.storage.load_state()?;
+        Ok(state.apps.get(id).cloned())
+    }
+
+    pub fn get_app_install_path(&self, id: &str) -> Result<Option<PathBuf>> {
+        let _ = self.get_app_internal(id)?;
+        let state = self.storage.load_state()?;
+        Ok(state.apps.get(id).and_then(|s| s.install_path.clone()))
+    }
+
+    /// Sets or clears the strictly local per-app `install_path` in `state.json`.
+    /// Validates any custom path is under `$HOME`, user-owned, not a symlink,
+    /// and neither world-writable nor sticky (`mode & 0o1002 == 0`).
+    ///
+    /// When pointing to an existing `.AppImage` file (adoption), also records
+    /// `installed_path` and sets `installed_version` from `manual_installed_version`
+    /// (if provided) or extracted from the filename when versioned.
+    pub fn set_app_install_path(
+        &self,
+        id: &str,
+        install_path: Option<&Path>,
+        manual_installed_version: Option<&str>,
+    ) -> Result<AppState> {
+        let app = self.get_app_internal(id)?;
+        let manual_ver = manual_installed_version
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+
+        let validated = match install_path {
+            Some(raw) if !raw.to_string_lossy().trim().is_empty() => {
+                Some(validate_safe_user_install_path(
+                    raw,
+                    &self.storage.paths().home_dir,
+                    app.package.format,
+                )?)
+            }
+            _ => None,
+        };
+
+        let detected_ver = match (&validated, &manual_ver) {
+            (Some(path), None)
+                if app.package.format == PackageFormat::Appimage
+                    && is_regular_file_no_symlink(path) =>
+            {
+                let paths = self.storage.paths();
+                detect_appimage_version(path, &paths.desktop_entries_dir(), &paths.home_dir)
+            }
+            _ => None,
+        };
+
+        self.storage.update_app_state(id, |s| match &validated {
+            Some(path) => {
+                let switched_path = s.install_path.as_deref() != Some(path.as_path());
+                s.install_path = Some(path.clone());
+                if app.package.format == PackageFormat::Appimage && is_regular_file_no_symlink(path)
+                {
+                    s.installed_path = Some(path.clone());
+                    if let Some(ver) = &manual_ver {
+                        s.installed_version = Some(ver.clone());
+                    } else if let Some(extracted) = &detected_ver {
+                        s.installed_version = Some(extracted.clone());
+                    } else if switched_path {
+                        s.installed_version = None;
+                    }
+                } else if let Some(ver) = &manual_ver {
+                    s.installed_version = Some(ver.clone());
+                }
+            }
+            None => {
+                s.install_path = None;
+            }
+        })
     }
 
     pub fn set_app_auto_download(&self, id: &str, enabled: bool) -> Result<AppState> {
@@ -434,6 +525,208 @@ impl GetVeService {
         crate::catalog::fetch_catalog_url(&settings.recipe_catalog_url, true).await
     }
 
+    /// Performs a read-only, strictly user-triggered local scan of installed native packages
+    /// and user-space AppImages, then matches them 100% locally in memory against the
+    /// optional `catalog` index and GetVe's currently tracked apps.
+    ///
+    /// Security & privacy invariants:
+    /// - Never called on startup or during `check --notify`.
+    /// - Never sends the scanned package list over the network.
+    /// - Never modifies or locks host packages.
+    pub fn scan_installed_apps(
+        &self,
+        catalog: Option<&RecipeCatalogIndex>,
+    ) -> Result<Vec<ScannedApp>> {
+        let paths = self.storage.paths();
+        let mut extra_dirs = Vec::new();
+        if let Ok(settings) = self.get_settings()
+            && let Some(dir) = &settings.default_appimage_dir
+            && let Ok(valid_dir) =
+                validate_safe_user_dir(dir, &paths.home_dir, "default_appimage_dir")
+        {
+            extra_dirs.push(valid_dir);
+        }
+
+        let mut scanned = self
+            .host
+            .scan_installed_apps_with_extra_dirs(paths, &extra_dirs);
+
+        // Strictly read-only detection of already-existing AppImages using validated
+        // `known_appimage_paths` hints from the loaded catalog.
+        if let Some(cat) = catalog {
+            let mut seen_paths: std::collections::HashSet<PathBuf> = scanned
+                .iter()
+                .filter_map(|a| a.detected_path.as_ref())
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                .collect();
+
+            for recipe in &cat.recipes {
+                let claimed = self.claimed_install_paths_excluding(&recipe.id);
+                if let Some((hint, found_path)) =
+                    detect_existing_known_appimage_excluding(recipe, &paths.home_dir, &claimed)
+                {
+                    let key =
+                        std::fs::canonicalize(&found_path).unwrap_or_else(|_| found_path.clone());
+                    if seen_paths.insert(key) {
+                        let filename = found_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("app.AppImage")
+                            .to_string();
+                        let version = detect_appimage_version(
+                            &found_path,
+                            &paths.desktop_entries_dir(),
+                            &paths.home_dir,
+                        )
+                        .unwrap_or_default();
+                        scanned.push(ScannedApp {
+                            name: recipe.name.clone(),
+                            package_name: filename,
+                            version,
+                            format: PackageFormat::Appimage,
+                            has_system_repo: false,
+                            source_origin: hint,
+                            detected_path: Some(found_path),
+                            matched_recipe_id: None,
+                            already_tracked: false,
+                        });
+                    }
+                }
+            }
+            scanned.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| {
+                        a.package_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.package_name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.format.to_string().cmp(&b.format.to_string()))
+            });
+        }
+
+        let tracked = self.list_apps_internal()?;
+        match_scanned_apps_with_catalog(&mut scanned, catalog, &tracked);
+        Ok(scanned)
+    }
+
+    /// Collects canonicalized `install_path`s currently claimed by all tracked apps
+    /// other than `exclude_app_id`.
+    fn claimed_install_paths_excluding(
+        &self,
+        exclude_app_id: &str,
+    ) -> std::collections::HashSet<PathBuf> {
+        let mut claimed = std::collections::HashSet::new();
+        let home_dir = &self.storage.paths().home_dir;
+        let Ok(tracked_apps) = self.list_apps_internal() else {
+            return claimed;
+        };
+        let tracked_ids: std::collections::HashSet<&str> =
+            tracked_apps.iter().map(|a| a.id.as_str()).collect();
+        let Ok(state_file) = self.storage.load_state() else {
+            return claimed;
+        };
+        for (app_id, app_state) in &state_file.apps {
+            if app_id == exclude_app_id || !tracked_ids.contains(app_id.as_str()) {
+                continue;
+            }
+            if let Some(install_path) = &app_state.install_path {
+                let expanded = expand_tilde_path(install_path, home_dir)
+                    .unwrap_or_else(|_| install_path.clone());
+                let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+                claimed.insert(canonical);
+            }
+        }
+        claimed
+    }
+
+    /// Imports selected catalog entries and performs a strictly read-only check on
+    /// `known_appimage_paths` to adopt any ALREADY-EXISTING `.AppImage` on disk,
+    /// refusing to adopt any path already claimed by another tracked app's `install_path`.
+    /// Fresh installs are never directed to a recipe's `known_appimage_paths`.
+    pub fn import_catalog_entries(
+        &self,
+        entries: &[CatalogRecipeEntry],
+        overwrite: bool,
+    ) -> Result<CatalogImportResult> {
+        let apps: Vec<AppConfig> = entries.iter().map(|e| e.app.clone()).collect();
+        let imported = self.import_catalog_recipes(&apps, overwrite)?;
+        let home_dir = &self.storage.paths().home_dir;
+        let mut adopted = Vec::new();
+
+        for entry in entries {
+            if entry.app.package.format == PackageFormat::Appimage {
+                let claimed = self.claimed_install_paths_excluding(&entry.id);
+                if let Some((_hint, existing_path)) =
+                    detect_existing_known_appimage_excluding(entry, home_dir, &claimed)
+                    && self
+                        .set_app_install_path(&entry.id, Some(&existing_path), None)
+                        .is_ok()
+                {
+                    adopted.push((entry.id.clone(), existing_path));
+                }
+            }
+        }
+
+        Ok((imported, adopted))
+    }
+
+    /// Imports matched recipes selected from the Phase 11 Scan Installed Apps modal and
+    /// automatically pre-links each matched `.AppImage`'s local `install_path` to the
+    /// scanned `.AppImage` file on disk (when safely under `$HOME`, user-owned, and
+    /// not already claimed by another tracked app's `install_path`).
+    pub fn import_scanned_catalog_recipes(
+        &self,
+        entries: &[CatalogRecipeEntry],
+        scanned: &[ScannedApp],
+        overwrite: bool,
+    ) -> Result<CatalogImportResult> {
+        let apps: Vec<AppConfig> = entries.iter().map(|e| e.app.clone()).collect();
+        let imported = self.import_catalog_recipes(&apps, overwrite)?;
+        let home_dir = &self.storage.paths().home_dir;
+        let mut adopted = Vec::new();
+
+        for entry in entries {
+            if entry.app.package.format != PackageFormat::Appimage {
+                continue;
+            }
+            let claimed = self.claimed_install_paths_excluding(&entry.id);
+            if let Some(matched_scan) = scanned.iter().find(|s| {
+                s.format == PackageFormat::Appimage
+                    && s.matched_recipe_id.as_deref() == Some(entry.id.as_str())
+                    && s.detected_path.as_ref().is_some_and(|p| p.is_file())
+            }) && let Some(detected_path) = matched_scan.detected_path.as_deref()
+            {
+                let canonical = std::fs::canonicalize(detected_path)
+                    .unwrap_or_else(|_| detected_path.to_path_buf());
+                if !claimed.contains(&canonical) {
+                    let ver = (!matched_scan.version.trim().is_empty())
+                        .then_some(matched_scan.version.as_str());
+                    if self
+                        .set_app_install_path(&entry.id, Some(detected_path), ver)
+                        .is_ok()
+                    {
+                        adopted.push((entry.id.clone(), detected_path.to_path_buf()));
+                        continue;
+                    }
+                }
+            }
+
+            // Fallback: strictly read-only check on `known_appimage_paths` if already on disk.
+            if let Some((_hint, existing_path)) =
+                detect_existing_known_appimage_excluding(entry, home_dir, &claimed)
+                && self
+                    .set_app_install_path(&entry.id, Some(&existing_path), None)
+                    .is_ok()
+            {
+                adopted.push((entry.id.clone(), existing_path));
+            }
+        }
+
+        Ok((imported, adopted))
+    }
+
     /// Validates all selected catalog recipes upfront before saving any of them so
     /// a conflict or invalid entry cannot leave a partial import behind.
     pub fn import_catalog_recipes(
@@ -541,21 +834,38 @@ impl GetVeService {
         for app in apps {
             let state = state_file.apps.get(&app.id);
             let capability = self.host.capability_for(&app.package);
-            let installed_version = self.host.query_installed_version(&app, state);
+            let installed_version =
+                self.host
+                    .query_installed_version_with_paths(&app, state, self.storage.paths());
             let latest_version = state.and_then(|s| s.latest_version.clone());
             let last_error = state.and_then(|s| s.last_error.clone());
             let last_updated_at = state.and_then(|s| s.last_updated_at.or(s.last_checked_at));
+            let has_linked_appimage = has_linked_appimage_file(&app, state);
             let is_installed = installed_version.is_some()
+                || has_linked_appimage
                 || state
                     .and_then(|s| s.installed_path.as_ref())
                     .is_some_and(|p| p.exists());
-            let icon_path = resolve_app_icon(&app, is_installed, self.storage.paths());
+            let resolved_install_path = state
+                .and_then(|s| s.install_path.as_deref().or(s.installed_path.as_deref()))
+                .map(|p| {
+                    expand_tilde_path(p, &self.storage.paths().home_dir)
+                        .unwrap_or_else(|_| p.to_path_buf())
+                });
+            let icon_candidates = resolve_app_icon_candidates_with_install_path(
+                &app,
+                is_installed,
+                resolved_install_path.as_deref(),
+                self.storage.paths(),
+            );
+            let icon_path = icon_candidates.first().cloned();
             let status = compute_status(
                 &capability,
                 installed_version.as_deref(),
                 latest_version.as_deref(),
                 last_error.as_deref(),
                 state,
+                has_linked_appimage,
             );
             let auto_download = state.is_some_and(|s| s.auto_download);
             let latest_release_notes = state
@@ -597,6 +907,7 @@ impl GetVeService {
                 last_error,
                 last_updated_at,
                 icon_path,
+                icon_candidates,
                 auto_download,
                 latest_release_notes,
                 skipped_version,
@@ -637,7 +948,9 @@ impl GetVeService {
 
         let state_file = self.storage.load_state()?;
         let state = state_file.apps.get(&app.id);
-        let installed_version = self.host.query_installed_version(&app, state);
+        let installed_version =
+            self.host
+                .query_installed_version_with_paths(&app, state, self.storage.paths());
         let capability = self.host.capability_for(&app.package);
         let update_available = match installed_version.as_deref() {
             Some(inst) => is_newer(&discovery.selected.version, inst),
@@ -876,13 +1189,16 @@ impl GetVeService {
                             continue;
                         }
                     };
-                    let plan_res = build_install_plan(
+                    let app_install_path = app_state.and_then(|s| s.install_path.as_deref());
+                    let plan_res = build_install_plan_with_paths(
                         &app,
                         &artifact,
                         report.installed_version.clone(),
                         &self.host,
                         self.storage.paths(),
                         ElevationMethod::Pkexec,
+                        app_install_path,
+                        settings.default_appimage_dir.as_deref(),
                     );
                     let install_res = plan_res.and_then(|plan| self.commit_install(&plan));
                     match install_res {
@@ -924,13 +1240,16 @@ impl GetVeService {
                             continue;
                         }
                     };
-                    match build_install_plan(
+                    let app_install_path = app_state.and_then(|s| s.install_path.as_deref());
+                    match build_install_plan_with_paths(
                         &app,
                         &artifact,
                         report.installed_version.clone(),
                         &self.host,
                         self.storage.paths(),
                         ElevationMethod::Pkexec,
+                        app_install_path,
+                        settings.default_appimage_dir.as_deref(),
                     ) {
                         Ok(plan) => {
                             out.pending_elevated_plans.push(plan);
@@ -1108,7 +1427,11 @@ impl GetVeService {
         let prev_notified_version = prev_state
             .as_ref()
             .and_then(|s| s.last_notified_version.clone());
-        let installed_version = self.host.query_installed_version(app, prev_state.as_ref());
+        let installed_version = self.host.query_installed_version_with_paths(
+            app,
+            prev_state.as_ref(),
+            self.storage.paths(),
+        );
 
         if prev_state.as_ref().is_some_and(|s| s.hold_updates) {
             return CheckReport {
@@ -1166,6 +1489,7 @@ impl GetVeService {
                     Some(&version),
                     None,
                     updated_state.as_ref(),
+                    has_linked_appimage_file(app, updated_state.as_ref()),
                 );
 
                 CheckReport {
@@ -1279,18 +1603,26 @@ impl GetVeService {
         }
 
         let state_file = self.storage.load_state()?;
-        let current_version = self
-            .host
-            .query_installed_version(&app, state_file.apps.get(&app.id));
+        let app_state = state_file.apps.get(&app.id);
+        let current_version =
+            self.host
+                .query_installed_version_with_paths(&app, app_state, self.storage.paths());
+        let app_install_path = app_state.and_then(|s| s.install_path.as_deref());
+        let default_appimage_dir = self
+            .get_settings()
+            .ok()
+            .and_then(|s| s.default_appimage_dir);
 
         let artifact = self.download_app(id, None).await?;
-        build_install_plan(
+        build_install_plan_with_paths(
             &app,
             &artifact,
             current_version,
             &self.host,
             self.storage.paths(),
             elevation,
+            app_install_path,
+            default_appimage_dir.as_deref(),
         )
     }
 
@@ -1425,12 +1757,23 @@ fn build_client(app: &AppConfig) -> Result<PinnedHttpClient> {
     )
 }
 
+fn has_linked_appimage_file(app: &AppConfig, state: Option<&AppState>) -> bool {
+    if app.package.format != PackageFormat::Appimage {
+        return false;
+    }
+    let Some(path) = state.and_then(|s| s.install_path.as_ref()) else {
+        return false;
+    };
+    is_regular_file_no_symlink(path)
+}
+
 fn compute_status(
     capability: &InstallCapability,
     installed_version: Option<&str>,
     latest_version: Option<&str>,
     last_error: Option<&str>,
     state: Option<&AppState>,
+    has_linked_appimage_on_disk: bool,
 ) -> AppStatus {
     if state.is_some_and(|s| s.hold_updates) {
         return AppStatus::Held;
@@ -1439,6 +1782,12 @@ fn compute_status(
         return AppStatus::Error;
     }
     let Some(latest) = latest_version else {
+        if !matches!(capability, InstallCapability::DownloadOnly { .. })
+            && installed_version.is_none()
+            && has_linked_appimage_on_disk
+        {
+            return AppStatus::InstalledVersionUnknown;
+        }
         return AppStatus::Unknown;
     };
 
@@ -1464,6 +1813,7 @@ fn compute_status(
                 AppStatus::UpToDate
             }
         }
+        None if has_linked_appimage_on_disk => AppStatus::InstalledVersionUnknown,
         None => AppStatus::NotInstalled,
     }
 }
@@ -2393,6 +2743,7 @@ mod tests {
                 elevation_command: None,
                 rootless_command: None,
                 target_paths: Vec::new(),
+                preserved_desktop_entry: None,
             };
             svc.commit_install(&plan).unwrap()
         };
@@ -2487,6 +2838,7 @@ mod tests {
                 elevation_command: None,
                 rootless_command: None,
                 target_paths: Vec::new(),
+                preserved_desktop_entry: None,
             };
             svc.commit_install(&plan).unwrap()
         };
@@ -2661,5 +3013,178 @@ mod tests {
                 .as_deref(),
             Some("1.0.0")
         );
+    }
+
+    #[test]
+    fn adopts_versioned_and_unversioned_appimage_files_safely() {
+        let tmp = TempDir::new().unwrap();
+        let host = HostCapabilities {
+            distro_name: "Fedora Linux".to_string(),
+            has_dnf: true,
+            has_zypper: false,
+            has_rpm: true,
+            has_apt: false,
+            has_dpkg_query: false,
+            has_pacman: false,
+            has_flatpak: true,
+            has_sudo: true,
+            has_pkexec: true,
+        };
+        let svc = GetVeService::with_paths_and_host(XdgPaths::from_root(tmp.path()), host);
+        let home = svc.storage().paths().home_dir.clone();
+        let joplin_dir = home.join(".joplin");
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o755)
+            .create(&joplin_dir)
+            .unwrap();
+
+        let app = AppConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            id: "joplin-appimage".to_string(),
+            name: "Joplin".to_string(),
+            source_type: SourceType::GitForge,
+            source_url: "https://github.com/laurent22/joplin".to_string(),
+            custom_headers: BTreeMap::new(),
+            follow_redirects: true,
+            discovery: DiscoveryConfig::default(),
+            verification: VerificationConfig::default(),
+            package: PackageConfig {
+                format: PackageFormat::Appimage,
+                installed_package_name: None,
+                track_only: false,
+                download_dir: None,
+            },
+        };
+        svc.add_app(app, false).unwrap();
+
+        // 1. Versioned AppImage extracts version automatically from filename.
+        let versioned = joplin_dir.join("Joplin-3.7.27.AppImage");
+        std::fs::write(&versioned, b"appimage-bytes").unwrap();
+        std::fs::set_permissions(
+            &versioned,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let st1 = svc
+            .set_app_install_path("joplin-appimage", Some(&versioned), None)
+            .unwrap();
+        assert_eq!(st1.install_path.as_deref(), Some(versioned.as_path()));
+        assert_eq!(st1.installed_path.as_deref(), Some(versioned.as_path()));
+        assert_eq!(st1.installed_version.as_deref(), Some("3.7.27"));
+
+        // 2. Unversioned AppImage accepts optional manual Installed Version.
+        let unversioned = joplin_dir.join("Joplin.AppImage");
+        std::fs::write(&unversioned, b"appimage-bytes").unwrap();
+        std::fs::set_permissions(
+            &unversioned,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let st2 = svc
+            .set_app_install_path("joplin-appimage", Some(&unversioned), Some("3.7.25"))
+            .unwrap();
+        assert_eq!(st2.install_path.as_deref(), Some(unversioned.as_path()));
+        assert_eq!(st2.installed_path.as_deref(), Some(unversioned.as_path()));
+        assert_eq!(st2.installed_version.as_deref(), Some("3.7.25"));
+
+        // 3. Path outside $HOME is strictly rejected.
+        let outside = tmp.path().join("outside.AppImage");
+        std::fs::write(&outside, b"bad").unwrap();
+        assert!(
+            svc.set_app_install_path("joplin-appimage", Some(&outside), None)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unversioned_adopted_appimage_detects_version_or_reports_installed_version_unknown() {
+        let server = MockServer::start(|_| {
+            MockResponse::html(
+                200,
+                r#"<html><body><a href="/files/demo-3.8.0.AppImage">3.8.0</a></body></html>"#,
+            )
+        })
+        .await;
+
+        let tmp = TempDir::new().unwrap();
+        let svc =
+            GetVeService::with_paths_and_host(XdgPaths::from_root(tmp.path()), rootless_host())
+                .with_insecure_http_for_tests();
+        let home = svc.storage().paths().home_dir.clone();
+        let desktop_dir = svc.storage().paths().desktop_entries_dir();
+        let joplin_dir = home.join(".joplin");
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o755)
+            .create(&joplin_dir)
+            .unwrap();
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+
+        svc.storage()
+            .save_app_allow_http_for_tests(
+                &html_app(
+                    "joplin",
+                    server.url("/downloads"),
+                    PackageFormat::Appimage,
+                    false,
+                ),
+                false,
+            )
+            .unwrap();
+
+        let unversioned = joplin_dir.join("Joplin.AppImage");
+        std::fs::write(&unversioned, b"appimage-bytes").unwrap();
+        std::fs::set_permissions(
+            &unversioned,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        // 1. No version in filename, no .desktop, no VERSION file => Installed (Version Unknown)
+        //    both before and after checking upstream.
+        let st = svc
+            .set_app_install_path("joplin", Some(&unversioned), None)
+            .unwrap();
+        assert_eq!(st.installed_version, None);
+
+        let before_check = svc.list_summaries().unwrap();
+        assert_eq!(before_check[0].status, AppStatus::InstalledVersionUnknown);
+        assert_eq!(
+            before_check[0].status.to_string(),
+            "Installed (Version Unknown)"
+        );
+
+        let report = svc.check_app("joplin").await.unwrap();
+        assert_eq!(report.status, AppStatus::InstalledVersionUnknown);
+        assert_eq!(report.installed_version, None);
+        assert_eq!(report.latest_version.as_deref(), Some("3.8.0"));
+
+        let after_check = svc.list_summaries().unwrap();
+        assert_eq!(after_check[0].status, AppStatus::InstalledVersionUnknown);
+
+        // 2. Adding a sibling VERSION file lets read-only checks detect the version automatically.
+        let version_file = joplin_dir.join("VERSION");
+        std::fs::write(&version_file, b"3.7.27\n").unwrap();
+        let with_sibling = svc.list_summaries().unwrap();
+        assert_eq!(with_sibling[0].installed_version.as_deref(), Some("3.7.27"));
+        assert_eq!(with_sibling[0].status, AppStatus::UpdateAvailable);
+
+        // 3. Matching .desktop X-AppImage-Version= takes priority over sibling VERSION.
+        let desktop_file = desktop_dir.join("appimagekit-joplin.desktop");
+        std::fs::write(
+            &desktop_file,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Joplin\nExec={} %U\nX-AppImage-Version=3.8.0\n",
+                unversioned.display()
+            ),
+        )
+        .unwrap();
+        let with_desktop = svc.list_summaries().unwrap();
+        assert_eq!(with_desktop[0].installed_version.as_deref(), Some("3.8.0"));
+        assert_eq!(with_desktop[0].status, AppStatus::UpToDate);
+
+        // 4. Removing both version sources and removing the AppImage file falls back to NotInstalled.
+        std::fs::remove_file(&desktop_file).unwrap();
+        std::fs::remove_file(&version_file).unwrap();
+        std::fs::remove_file(&unversioned).unwrap();
+        let missing = svc.list_summaries().unwrap();
+        assert_eq!(missing[0].status, AppStatus::NotInstalled);
     }
 }

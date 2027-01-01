@@ -49,6 +49,18 @@ impl GitForgeAssetPreset {
         }
     }
 
+    pub fn from_package_format(format: PackageFormat) -> Option<Self> {
+        match format {
+            PackageFormat::Appimage => Some(Self::AppImage),
+            PackageFormat::Rpm => Some(Self::Rpm),
+            PackageFormat::Deb => Some(Self::Deb),
+            PackageFormat::ArchPkg => Some(Self::ArchPkg),
+            PackageFormat::Flatpak => Some(Self::Flatpak),
+            PackageFormat::Tarball => Some(Self::Tarball),
+            PackageFormat::Binary => None,
+        }
+    }
+
     pub fn host_arch() -> &'static str {
         std::env::consts::ARCH
     }
@@ -118,6 +130,121 @@ fn arch_regex_token(arch: &str) -> String {
         "" => String::new(),
         other => format!("({})", regex::escape(other)),
     }
+}
+
+/// Derives an architecture-aware asset regex for a `PackageFormat` + CPU architecture
+/// when `discovery.asset_regex` is left blank on a `git_forge` source.
+pub fn default_asset_regex_for_format(format: PackageFormat, arch: &str) -> Option<String> {
+    if let Some(preset) = GitForgeAssetPreset::from_package_format(format) {
+        return preset.asset_regex_for_arch(arch);
+    }
+    // Binary format: match host arch Linux binaries while excluding archives/installers/sidecars
+    // via explicit check in git_forge fallback helper.
+    let arch_tok = arch_regex_token(arch);
+    if arch_tok.is_empty() {
+        None
+    } else {
+        Some(format!(r"(?i){arch_tok}"))
+    }
+}
+
+/// Extension-only format matcher (excluding sidecars like `.sig`, `.sha256`, `.asc`, `.zsync`)
+/// used as a fallback when a release ships an un-arched Linux asset (e.g. `Joplin-3.7.27.AppImage`)
+/// without an explicit CPU token in its filename.
+pub fn asset_matches_format_extension(format: PackageFormat, name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    match format {
+        PackageFormat::Appimage => lower.ends_with(".appimage"),
+        PackageFormat::Rpm => lower.ends_with(".rpm"),
+        PackageFormat::Deb => lower.ends_with(".deb"),
+        PackageFormat::ArchPkg => lower.ends_with(".pkg.tar.zst"),
+        PackageFormat::Flatpak => lower.ends_with(".flatpak"),
+        PackageFormat::Tarball => {
+            (lower.ends_with(".tar.gz")
+                || lower.ends_with(".tgz")
+                || lower.ends_with(".tar.xz")
+                || lower.ends_with(".txz")
+                || lower.ends_with(".tar.bz2")
+                || lower.ends_with(".tbz2")
+                || lower.ends_with(".tar.zst"))
+                && !lower.ends_with(".pkg.tar.zst")
+        }
+        PackageFormat::Binary => {
+            let excluded_suffixes = [
+                ".sig",
+                ".asc",
+                ".sha256",
+                ".sha512",
+                ".sha1",
+                ".md5",
+                ".zsync",
+                ".blockmap",
+                ".txt",
+                ".md",
+                ".json",
+                ".yml",
+                ".yaml",
+                ".exe",
+                ".msi",
+                ".dmg",
+                ".pkg",
+                ".zip",
+                ".7z",
+                ".deb",
+                ".rpm",
+                ".appimage",
+                ".flatpak",
+                ".tar.gz",
+                ".tar.xz",
+                ".tar.bz2",
+                ".tar.zst",
+                ".tgz",
+                ".sbom",
+                ".pem",
+                ".pub",
+            ];
+            !excluded_suffixes.iter().any(|ext| lower.ends_with(ext))
+        }
+    }
+}
+
+/// Returns `true` if `name` explicitly mentions an OS or CPU architecture incompatible
+/// with a Linux `host_arch` host (e.g. `arm64`/`aarch64`/`win64`/`macos` on `x86_64`).
+pub fn asset_has_foreign_platform_or_arch(name: &str, host_arch: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let foreign_os = [
+        "windows", "win32", "win64", "mingw", "msvc", "darwin", "macos", "osx", "apple", "freebsd",
+        "openbsd", "netbsd", "android", "ios",
+    ];
+    if tokens.iter().any(|t| foreign_os.contains(t)) {
+        return true;
+    }
+
+    let host_norm = host_arch.trim().to_ascii_lowercase();
+    let foreign_arches: &[&str] = match host_norm.as_str() {
+        "x86_64" | "amd64" | "x64" => &[
+            "aarch64", "arm64", "armv7", "armv7l", "armv6", "armhf", "armel", "riscv64", "ppc64",
+            "ppc64le", "s390x", "loong64", "i386", "i686", "ia32",
+        ],
+        "aarch64" | "arm64" => &[
+            "x86_64", "amd64", "x64", "x86", "i386", "i686", "ia32", "riscv64", "ppc64", "ppc64le",
+            "s390x", "loong64",
+        ],
+        _ => &[],
+    };
+
+    tokens.iter().any(|t| {
+        foreign_arches.contains(t)
+            || (host_norm == "x86_64" && (*t == "arm" || t.starts_with("armv")))
+    })
 }
 
 #[cfg(test)]

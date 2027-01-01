@@ -65,7 +65,7 @@ Every `recipes/*.getve.json` must satisfy:
 
 - Valid UTF-8 JSON object with `schema_version: 1`
 - Non-empty `name`, valid slug `id` matching the filename `<id>.getve.json`
-- Valid `source_type`: `git_forge`, `json_manifest`, `html_page`, or `direct_url`
+- Valid `source_type`: `git_forge`, `json_manifest`, `html_page`, `direct_url`, or `apt_repo`
 - HTTPS `source_url` (and HTTPS `gpg_key_url` if specified)
 - Valid `package.format`: `rpm`, `deb`, `arch_pkg`, `appimage`, `flatpak`, `tarball`, or `binary`
 - Zero unknown fields (strictly matches GetVe's `AppConfig` schema)

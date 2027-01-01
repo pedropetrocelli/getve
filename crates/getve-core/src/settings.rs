@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,8 @@ use url::Url;
 use crate::config::CURRENT_SCHEMA_VERSION;
 use crate::error::{GetVeError, Result};
 use crate::host::InstallCapability;
+use crate::installer::validate_safe_user_dir;
+use crate::storage::XdgPaths;
 
 /// Default static HTTPS index URL for the community recipe catalog.
 /// Never fetched automatically — only on explicit user action.
@@ -39,7 +42,35 @@ pub fn validate_catalog_url(raw: &str) -> Result<Option<Url>> {
     Ok(Some(parsed))
 }
 
-/// Supported background update check intervals shared by the CLI and future GUI.
+/// Validates a custom `default_appimage_dir` path against `$HOME`:
+/// must be under `$HOME`, user-owned, not a symlink, and neither world-writable
+/// nor sticky (`mode & 0o1002 == 0`).
+pub fn validate_default_appimage_dir(dir: &Path, home_dir: &Path) -> Result<PathBuf> {
+    validate_safe_user_dir(dir, home_dir, "default_appimage_dir")
+}
+
+fn validate_path_syntax(path: &Path, label: &str) -> Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if raw.contains('\0') {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "{label} must not contain null bytes"
+        )));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must not contain '..'",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckInterval {
     #[serde(rename = "manual")]
@@ -401,6 +432,8 @@ pub struct UserSettings {
     pub auto_download_mode: AutoDownloadMode,
     #[serde(default)]
     pub auto_install_mode: AutoInstallMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_appimage_dir: Option<PathBuf>,
 }
 
 impl Default for UserSettings {
@@ -416,6 +449,7 @@ impl Default for UserSettings {
             start_at_login: false,
             auto_download_mode: AutoDownloadMode::default(),
             auto_install_mode: AutoInstallMode::default(),
+            default_appimage_dir: None,
         }
     }
 }
@@ -429,7 +463,29 @@ impl UserSettings {
             )));
         }
         validate_catalog_url(&self.recipe_catalog_url)?;
+        if let Some(dir) = &self.default_appimage_dir {
+            validate_path_syntax(dir, "default_appimage_dir")?;
+        }
         Ok(())
+    }
+
+    /// Validates all settings including filesystem containment, ownership, and
+    /// permission checks for `default_appimage_dir` under `home_dir`.
+    pub fn validate_with_home(&self, home_dir: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(dir) = &self.default_appimage_dir {
+            validate_default_appimage_dir(dir, home_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves the global AppImage directory, validating any custom path under `$HOME`
+    /// and defaulting to `~/Applications` when `default_appimage_dir` is `None`.
+    pub fn effective_appimage_dir(&self, paths: &XdgPaths) -> Result<PathBuf> {
+        match &self.default_appimage_dir {
+            Some(dir) => validate_default_appimage_dir(dir, &paths.home_dir),
+            None => Ok(paths.applications_dir()),
+        }
     }
 
     /// Enforces the invariant that `auto_install_mode` effectively resolves to `None`
@@ -514,6 +570,7 @@ mod tests {
                 start_at_login: false,
                 auto_download_mode: AutoDownloadMode::default(),
                 auto_install_mode: AutoInstallMode::default(),
+                default_appimage_dir: None,
             };
             let json = serde_json::to_string(&settings).unwrap();
             let parsed: UserSettings = serde_json::from_str(&json).unwrap();
@@ -603,6 +660,7 @@ mod tests {
                 start_at_login: false,
                 auto_download_mode: AutoDownloadMode::default(),
                 auto_install_mode: AutoInstallMode::default(),
+                default_appimage_dir: None,
             };
             let json = serde_json::to_string(&settings).unwrap();
             let parsed: UserSettings = serde_json::from_str(&json).unwrap();

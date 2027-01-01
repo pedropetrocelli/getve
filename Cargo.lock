@@ -1666,21 +1666,24 @@ dependencies = [
 
 [[package]]
 name = "getve-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
  "getve-core",
  "hex",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
 name = "getve-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -1706,10 +1709,11 @@ dependencies = [
 
 [[package]]
 name = "getve-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "getve-core",
+ "image",
  "ksni",
  "rfd",
  "serde_json",
@@ -2554,6 +2558,9 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
@@ -4553,9 +4560,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "ruzstd"
-version = "0.8.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
 ]

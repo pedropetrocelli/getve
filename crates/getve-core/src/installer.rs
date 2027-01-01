@@ -21,6 +21,7 @@ use crate::host::{
 use crate::http::{
     PinnedHttpClient, filename_from_content_disposition, filename_from_url, sanitize_filename,
 };
+use crate::icons::find_existing_desktop_entry_for_target;
 use crate::providers::ReleaseCandidate;
 use crate::storage::{RestorePoint, XdgPaths, atomic_write};
 use crate::verifier::{
@@ -32,6 +33,9 @@ pub const MAX_RESTORE_POINTS_PER_APP: usize = 2;
 
 /// Maximum decompressed size allowed when extracting tarball archives (4 GiB).
 pub const MAX_DECOMPRESSED_TAR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum LZMA2 dictionary size allowed for `.tar.xz` archives (64 MiB).
+pub const MAX_XZ_TAR_DICT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 const LINUX_O_NOFOLLOW: i32 = 0o100000;
@@ -84,6 +88,8 @@ pub struct InstallPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootless_command: Option<Vec<String>>,
     pub target_paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_desktop_entry: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +220,421 @@ fn ensure_private_staging_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Expands a leading `~/` against `home_dir`. Rejects `~otheruser/...` and empty paths.
+pub fn expand_tilde_path(path: &Path, home_dir: &Path) -> Result<PathBuf> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GetVeError::ConfigInvalid(
+            "path must not be empty".to_string(),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(GetVeError::ConfigInvalid(
+            "path must not contain null bytes".to_string(),
+        ));
+    }
+    if trimmed == "~" {
+        return Ok(home_dir.to_path_buf());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if rest.is_empty() {
+            return Ok(home_dir.to_path_buf());
+        }
+        return Ok(home_dir.join(rest));
+    }
+    if trimmed.starts_with('~') {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "unsupported tilde expansion in path '{trimmed}' (only '~/' is allowed)"
+        )));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Returns `true` if `path` has a `.AppImage` extension (case-insensitive).
+pub fn is_appimage_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.len() > 9 && name[name.len() - 9..].eq_ignore_ascii_case(".appimage")
+        })
+}
+
+fn check_forbidden_rel_subpath(rel_path: &Path, expanded: &Path, label: &str) -> Result<()> {
+    let parts: Vec<&str> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if let Some(&first) = parts.first() {
+        if matches!(
+            first,
+            ".ssh" | ".gnupg" | ".bashrc" | ".zshrc" | ".profile" | ".bash_profile"
+        ) {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must not target sensitive path '~/{first}'",
+                expanded.display()
+            )));
+        }
+        if parts.len() >= 2 && first == ".local" && parts[1] == "bin" {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must not target '~/.local/bin'",
+                expanded.display()
+            )));
+        }
+        if parts.len() >= 2 && first == ".config" && matches!(parts[1], "autostart" | "systemd") {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must not target '~/.config/{}'",
+                expanded.display(),
+                parts[1]
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut cursor = path.parent();
+    while let Some(anc) = cursor {
+        if let Ok(canon_anc) = fs::canonicalize(anc) {
+            let tail = path.strip_prefix(anc).ok()?;
+            return Some(canon_anc.join(tail));
+        }
+        cursor = anc.parent();
+    }
+    None
+}
+
+fn check_forbidden_home_subpath(expanded: &Path, home_dir: &Path, label: &str) -> Result<()> {
+    // 1. Check the lexical path under home_dir.
+    if let Ok(rel_lex) = expanded.strip_prefix(home_dir) {
+        check_forbidden_rel_subpath(rel_lex, expanded, label)?;
+    }
+
+    // 2. Always also check the canonicalized path (or deepest canonicalized existing
+    //    ancestor + remaining suffix) so symlinked intermediate dirs like `~/x -> ~/.ssh`
+    //    cannot bypass the check.
+    if let Ok(canon_home) = fs::canonicalize(home_dir)
+        && let Some(canon_exp) = canonicalize_existing_prefix(expanded)
+        && let Ok(rel_canon) = canon_exp.strip_prefix(&canon_home)
+    {
+        check_forbidden_rel_subpath(rel_canon, expanded, label)?;
+    }
+
+    Ok(())
+}
+
+fn check_ancestors_within_home(
+    start: Option<&Path>,
+    canon_home: &Path,
+    uid: u32,
+    label: &str,
+) -> Result<()> {
+    let mut cursor = start;
+    while let Some(anc) = cursor {
+        if !anc.starts_with(canon_home) {
+            break;
+        }
+        let anc_meta = fs::symlink_metadata(anc)?;
+        if anc_meta.uid() != uid {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} ancestor '{}' must be owned by the current user",
+                anc.display()
+            )));
+        }
+        let anc_mode = anc_meta.permissions().mode();
+        if anc_mode & 0o1002 != 0 {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} ancestor '{}' must not be world-writable or sticky (mode {:04o})",
+                anc.display(),
+                anc_mode & 0o7777
+            )));
+        }
+        if anc == canon_home {
+            break;
+        }
+        cursor = anc.parent();
+    }
+    Ok(())
+}
+
+/// Validates that a user-configured directory path is strictly inside `home_dir`,
+/// owned by the current user, not a symlink, and neither world-writable nor sticky
+/// (`mode & 0o1002 == 0`). Works for both existing directories and not-yet-created
+/// subdirectories under an existing safe ancestor inside `home_dir`.
+pub fn validate_safe_user_dir(dir: &Path, home_dir: &Path, label: &str) -> Result<PathBuf> {
+    for comp in dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must not contain '..'",
+                dir.display()
+            )));
+        }
+    }
+
+    let expanded = expand_tilde_path(dir, home_dir)?;
+    for comp in expanded.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must not contain '..'",
+                expanded.display()
+            )));
+        }
+    }
+    if !expanded.is_absolute() {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "{label} '{}' must be an absolute path or start with '~/'",
+            dir.display()
+        )));
+    }
+    check_forbidden_home_subpath(&expanded, home_dir, label)?;
+
+    let uid = current_uid()?;
+
+    if let Ok(meta) = fs::symlink_metadata(&expanded) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must be a real directory, not a symlink or file",
+                expanded.display()
+            )));
+        }
+        if meta.uid() != uid {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must be owned by the current user",
+                expanded.display()
+            )));
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o1002 != 0 {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must not be world-writable or sticky (mode {:04o})",
+                expanded.display(),
+                mode & 0o7777
+            )));
+        }
+        let canon_home = fs::canonicalize(home_dir).map_err(|e| {
+            GetVeError::ConfigInvalid(format!(
+                "cannot resolve home directory '{}': {e}",
+                home_dir.display()
+            ))
+        })?;
+        let canon_dir = fs::canonicalize(&expanded)?;
+        if !canon_dir.starts_with(&canon_home) {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must be inside HOME ('{}')",
+                expanded.display(),
+                canon_home.display()
+            )));
+        }
+        // Check intermediate directories between canon_home and canon_dir.
+        check_ancestors_within_home(canon_dir.parent(), &canon_home, uid, label)?;
+        return Ok(expanded);
+    }
+
+    // Target directory does not exist yet: verify containment and deepest existing ancestor.
+    if !home_dir.exists() {
+        if !expanded.starts_with(home_dir) {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "{label} '{}' must be inside HOME ('{}')",
+                expanded.display(),
+                home_dir.display()
+            )));
+        }
+        return Ok(expanded);
+    }
+
+    let mut ancestor = expanded.parent();
+    while let Some(cur) = ancestor {
+        if fs::symlink_metadata(cur).is_ok() {
+            break;
+        }
+        ancestor = cur.parent();
+    }
+    let existing_ancestor = ancestor.ok_or_else(|| {
+        GetVeError::ConfigInvalid(format!(
+            "{label} '{}' has no existing parent directory",
+            expanded.display()
+        ))
+    })?;
+
+    let anc_meta = fs::symlink_metadata(existing_ancestor)?;
+    if anc_meta.file_type().is_symlink() || !anc_meta.is_dir() {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "{label} parent '{}' must be a real directory, not a symlink",
+            existing_ancestor.display()
+        )));
+    }
+    if anc_meta.uid() != uid {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "{label} parent '{}' must be owned by the current user",
+            existing_ancestor.display()
+        )));
+    }
+    let anc_mode = anc_meta.permissions().mode();
+    if anc_mode & 0o1002 != 0 {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "{label} parent '{}' must not be world-writable or sticky (mode {:04o})",
+            existing_ancestor.display(),
+            anc_mode & 0o7777
+        )));
+    }
+
+    let canon_home = fs::canonicalize(home_dir)?;
+    let canon_anc = fs::canonicalize(existing_ancestor)?;
+    if !canon_anc.starts_with(&canon_home) {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "{label} '{}' must be inside HOME ('{}')",
+            expanded.display(),
+            canon_home.display()
+        )));
+    }
+    check_ancestors_within_home(Some(canon_anc.as_path()), &canon_home, uid, label)?;
+
+    Ok(expanded)
+}
+
+/// Validates a strictly local per-app `install_path` (either a custom directory or,
+/// for AppImage/Binary, an existing or target file path) under `home_dir`.
+pub fn validate_safe_user_install_path(
+    path: &Path,
+    home_dir: &Path,
+    format: PackageFormat,
+) -> Result<PathBuf> {
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "install_path '{}' must not contain '..'",
+                path.display()
+            )));
+        }
+    }
+
+    let expanded = expand_tilde_path(path, home_dir)?;
+    if !expanded.is_absolute() {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "install_path '{}' must be an absolute path or start with '~/'",
+            path.display()
+        )));
+    }
+    check_forbidden_home_subpath(&expanded, home_dir, "install_path")?;
+
+    let uid = current_uid()?;
+    let existing_meta = fs::symlink_metadata(&expanded).ok();
+
+    if let Some(meta) = &existing_meta
+        && meta.file_type().is_symlink()
+    {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "install_path '{}' must not be a symlink",
+            expanded.display()
+        )));
+    }
+
+    let treat_as_file = match format {
+        PackageFormat::Appimage => {
+            is_appimage_path(&expanded) || existing_meta.as_ref().is_some_and(|m| m.is_file())
+        }
+        PackageFormat::Binary => existing_meta.as_ref().is_some_and(|m| m.is_file()),
+        _ => false,
+    };
+
+    if treat_as_file {
+        let filename = expanded
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                GetVeError::ConfigInvalid(format!(
+                    "install_path '{}' must have a valid filename",
+                    expanded.display()
+                ))
+            })?;
+        if filename.is_empty() || filename.starts_with('.') {
+            return Err(GetVeError::ConfigInvalid(format!(
+                "install_path '{}' must not target a hidden dotfile",
+                expanded.display()
+            )));
+        }
+        let parent = expanded.parent().ok_or_else(|| {
+            GetVeError::ConfigInvalid(format!(
+                "install_path '{}' has no parent directory",
+                expanded.display()
+            ))
+        })?;
+        let validated_parent = validate_safe_user_dir(parent, home_dir, "install_path")?;
+
+        if let Some(meta) = &existing_meta {
+            if !meta.is_file() {
+                return Err(GetVeError::ConfigInvalid(format!(
+                    "install_path '{}' must be a regular file",
+                    expanded.display()
+                )));
+            }
+            if meta.uid() != uid {
+                return Err(GetVeError::ConfigInvalid(format!(
+                    "install_path '{}' must be owned by the current user",
+                    expanded.display()
+                )));
+            }
+            let mode = meta.permissions().mode();
+            if mode & 0o1002 != 0 {
+                return Err(GetVeError::ConfigInvalid(format!(
+                    "install_path '{}' must not be world-writable or sticky (mode {:04o})",
+                    expanded.display(),
+                    mode & 0o7777
+                )));
+            }
+            if home_dir.exists() {
+                let canon_home = fs::canonicalize(home_dir)?;
+                let canon_file = fs::canonicalize(&expanded)?;
+                if !canon_file.starts_with(&canon_home) {
+                    return Err(GetVeError::ConfigInvalid(format!(
+                        "install_path '{}' must be inside HOME ('{}')",
+                        expanded.display(),
+                        canon_home.display()
+                    )));
+                }
+            }
+        }
+        return Ok(validated_parent.join(filename));
+    }
+
+    validate_safe_user_dir(&expanded, home_dir, "install_path")
+}
+
+/// Resolves the target `.AppImage` file path in strict priority order:
+/// 1. Per-app `install_path` (exact file path if `.AppImage` or existing file; else `<dir>/<id>.AppImage`)
+/// 2. Global `default_appimage_dir` (`<dir>/<id>.AppImage`)
+/// 3. Default `~/Applications/<id>.AppImage`
+pub fn resolve_appimage_target_path(
+    app_id: &str,
+    app_install_path: Option<&Path>,
+    default_appimage_dir: Option<&Path>,
+    paths: &XdgPaths,
+) -> Result<PathBuf> {
+    validate_id(app_id)?;
+    if let Some(custom) = app_install_path {
+        let validated =
+            validate_safe_user_install_path(custom, &paths.home_dir, PackageFormat::Appimage)?;
+        if is_appimage_path(&validated) || validated.is_file() {
+            return Ok(validated);
+        }
+        return Ok(validated.join(format!("{app_id}.AppImage")));
+    }
+
+    if let Some(global_dir) = default_appimage_dir {
+        let validated =
+            validate_safe_user_dir(global_dir, &paths.home_dir, "default_appimage_dir")?;
+        return Ok(validated.join(format!("{app_id}.AppImage")));
+    }
+
+    Ok(paths.applications_dir().join(format!("{app_id}.AppImage")))
+}
+
 /// Validates that a download directory is a real directory owned by the current UID
 /// and is neither world-writable nor sticky (`mode & 0o1002 == 0`).
 pub fn validate_safe_download_dir(dir: &Path) -> Result<()> {
@@ -269,6 +690,31 @@ pub fn build_install_plan(
     paths: &XdgPaths,
     elevation: ElevationMethod,
 ) -> Result<InstallPlan> {
+    build_install_plan_with_paths(
+        app,
+        artifact,
+        current_version,
+        host,
+        paths,
+        elevation,
+        None,
+        None,
+    )
+}
+
+/// Builds a transparent `InstallPlan` taking optional local per-app `install_path`
+/// and global `default_appimage_dir` into account.
+#[allow(clippy::too_many_arguments)]
+pub fn build_install_plan_with_paths(
+    app: &AppConfig,
+    artifact: &DownloadArtifact,
+    current_version: Option<String>,
+    host: &HostCapabilities,
+    paths: &XdgPaths,
+    elevation: ElevationMethod,
+    app_install_path: Option<&Path>,
+    default_appimage_dir: Option<&Path>,
+) -> Result<InstallPlan> {
     let capability = host.capability_for(&app.package);
     match &capability {
         InstallCapability::DownloadOnly { .. } => {
@@ -309,36 +755,75 @@ pub fn build_install_plan(
                 elevation_command: Some(cmd),
                 rootless_command: None,
                 target_paths: Vec::new(),
+                preserved_desktop_entry: None,
             })
         }
         InstallCapability::InstallableRootless => {
-            let (rootless_command, target_paths) = match app.package.format {
-                PackageFormat::Appimage => (
-                    None,
-                    vec![
-                        paths
-                            .applications_dir()
-                            .join(format!("{}.AppImage", app.id)),
-                        paths
-                            .desktop_entries_dir()
-                            .join(format!("getve-{}.desktop", app.id)),
-                    ],
-                ),
+            let (rootless_command, target_paths, preserved_desktop_entry) = match app.package.format
+            {
+                PackageFormat::Appimage => {
+                    let target = resolve_appimage_target_path(
+                        &app.id,
+                        app_install_path,
+                        default_appimage_dir,
+                        paths,
+                    )?;
+                    if let Some(existing_desktop) =
+                        find_existing_appimage_desktop_entry(&app.id, &target, paths)
+                    {
+                        (None, vec![target], Some(existing_desktop))
+                    } else {
+                        (
+                            None,
+                            vec![
+                                target,
+                                paths
+                                    .desktop_entries_dir()
+                                    .join(format!("getve-{}.desktop", app.id)),
+                            ],
+                            None,
+                        )
+                    }
+                }
                 PackageFormat::Flatpak => {
                     let canonical = fs::canonicalize(&artifact.file_path)
                         .unwrap_or_else(|_| artifact.file_path.clone());
                     let file_arg = canonical.to_string_lossy().to_string();
-                    (Some(flatpak_install_args(&file_arg)), Vec::new())
+                    (Some(flatpak_install_args(&file_arg)), Vec::new(), None)
                 }
-                PackageFormat::Binary => (
-                    None,
-                    vec![
-                        paths.rootless_apps_dir().join(&app.id).join(&app.id),
-                        paths.local_bin_dir().join(&app.id),
-                    ],
-                ),
-                PackageFormat::Tarball => (None, vec![paths.rootless_apps_dir().join(&app.id)]),
-                _ => (None, Vec::new()),
+                PackageFormat::Binary => {
+                    let target = if let Some(custom) = app_install_path {
+                        let validated = validate_safe_user_install_path(
+                            custom,
+                            &paths.home_dir,
+                            PackageFormat::Binary,
+                        )?;
+                        if validated.is_file() {
+                            validated
+                        } else {
+                            validated.join(&app.id)
+                        }
+                    } else {
+                        paths.rootless_apps_dir().join(&app.id).join(&app.id)
+                    };
+                    let link_path = paths.local_bin_dir().join(&app.id);
+                    let mut targets = vec![target.clone()];
+                    if link_path != target {
+                        targets.push(link_path);
+                    }
+                    (None, targets, None)
+                }
+                PackageFormat::Tarball => {
+                    let target_dir = if let Some(custom) = app_install_path {
+                        let validated =
+                            validate_safe_user_dir(custom, &paths.home_dir, "install_path")?;
+                        validated.join(&app.id)
+                    } else {
+                        paths.rootless_apps_dir().join(&app.id)
+                    };
+                    (None, vec![target_dir], None)
+                }
+                _ => (None, Vec::new(), None),
             };
 
             Ok(InstallPlan {
@@ -356,6 +841,7 @@ pub fn build_install_plan(
                 elevation_command: None,
                 rootless_command,
                 target_paths,
+                preserved_desktop_entry,
             })
         }
     }
@@ -623,9 +1109,27 @@ fn install_flatpak(plan: &InstallPlan) -> Result<InstallOutcome> {
 }
 
 fn install_appimage(plan: &InstallPlan, paths: &XdgPaths) -> Result<InstallOutcome> {
-    let apps_dir = paths.applications_dir();
-    fs::create_dir_all(&apps_dir)?;
-    let target = apps_dir.join(format!("{}.AppImage", plan.app_id));
+    validate_id(&plan.app_id)?;
+    let target = if let Some(planned) = plan.target_paths.first() {
+        validate_safe_user_install_path(planned, &paths.home_dir, PackageFormat::Appimage)?
+    } else {
+        paths
+            .applications_dir()
+            .join(format!("{}.AppImage", plan.app_id))
+    };
+    let apps_dir = target.parent().ok_or_else(|| {
+        GetVeError::Storage(format!(
+            "AppImage target '{}' has no parent directory",
+            target.display()
+        ))
+    })?;
+    if !apps_dir.exists() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(apps_dir)?;
+    }
+    validate_safe_user_dir(apps_dir, &paths.home_dir, "AppImage target directory")?;
 
     let mut notes = Vec::new();
     let restore_point = if target.is_file() {
@@ -646,11 +1150,21 @@ fn install_appimage(plan: &InstallPlan, paths: &XdgPaths) -> Result<InstallOutco
         None
     };
 
-    atomic_copy_executable(&plan.local_file, &apps_dir, &target)?;
+    atomic_copy_executable(&plan.local_file, apps_dir, &target)?;
 
-    let desktop_path = write_appimage_desktop_entry(paths, &plan.app_id, &plan.app_name, &target)?;
     notes.push(format!("installed AppImage to {}", target.display()));
-    notes.push(format!("wrote desktop entry to {}", desktop_path.display()));
+    if let Some(existing_desktop) =
+        find_existing_appimage_desktop_entry(&plan.app_id, &target, paths)
+    {
+        notes.push(format!(
+            "preserved existing desktop entry at {}",
+            existing_desktop.display()
+        ));
+    } else {
+        let desktop_path =
+            write_appimage_desktop_entry(paths, &plan.app_id, &plan.app_name, &target)?;
+        notes.push(format!("wrote desktop entry to {}", desktop_path.display()));
+    }
 
     Ok(InstallOutcome {
         installed_version: plan.new_version.clone(),
@@ -662,35 +1176,94 @@ fn install_appimage(plan: &InstallPlan, paths: &XdgPaths) -> Result<InstallOutco
 
 fn install_binary(plan: &InstallPlan, paths: &XdgPaths) -> Result<InstallOutcome> {
     validate_id(&plan.app_id)?;
-    let app_dir = paths.rootless_apps_dir().join(&plan.app_id);
-    fs::create_dir_all(&app_dir)?;
-    let target = app_dir.join(&plan.app_id);
-    atomic_copy_executable(&plan.local_file, &app_dir, &target)?;
+    let target = if let Some(planned) = plan.target_paths.first() {
+        let validated =
+            validate_safe_user_install_path(planned, &paths.home_dir, PackageFormat::Binary)?;
+        if validated.is_dir() {
+            validated.join(&plan.app_id)
+        } else {
+            validated
+        }
+    } else {
+        paths
+            .rootless_apps_dir()
+            .join(&plan.app_id)
+            .join(&plan.app_id)
+    };
+    let app_dir = target.parent().ok_or_else(|| {
+        GetVeError::Storage(format!(
+            "binary target '{}' has no parent directory",
+            target.display()
+        ))
+    })?;
+    if !app_dir.exists() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(app_dir)?;
+    }
+    atomic_copy_executable(&plan.local_file, app_dir, &target)?;
 
+    let mut notes = vec![format!("installed binary to {}", target.display())];
     let bin_dir = paths.local_bin_dir();
     fs::create_dir_all(&bin_dir)?;
     let link_path = bin_dir.join(&plan.app_id);
-    replace_symlink(&plan.app_id, &target, &link_path)?;
+    if link_path != target {
+        replace_symlink(&plan.app_id, &target, &link_path)?;
+        notes.push(format!(
+            "symlinked {} -> {}",
+            link_path.display(),
+            target.display()
+        ));
+    }
 
     Ok(InstallOutcome {
         installed_version: plan.new_version.clone(),
-        installed_path: Some(target.clone()),
-        notes: vec![
-            format!("installed binary to {}", target.display()),
-            format!("symlinked {} -> {}", link_path.display(), target.display()),
-        ],
+        installed_path: Some(target),
+        notes,
         restore_point: None,
     })
 }
 
 fn install_tarball(plan: &InstallPlan, paths: &XdgPaths) -> Result<InstallOutcome> {
-    let rootless_dir = paths.rootless_apps_dir();
-    fs::create_dir_all(&rootless_dir)?;
+    validate_id(&plan.app_id)?;
+    let default_final_dir = paths.rootless_apps_dir().join(&plan.app_id);
+    let final_dir = if let Some(planned) = plan.target_paths.first() {
+        if planned == &default_final_dir {
+            default_final_dir
+        } else {
+            let parent = planned.parent().ok_or_else(|| {
+                GetVeError::Storage(format!(
+                    "tarball target '{}' has no parent directory",
+                    planned.display()
+                ))
+            })?;
+            let validated_parent = validate_safe_user_dir(parent, &paths.home_dir, "install_path")?;
+            validated_parent.join(
+                planned
+                    .file_name()
+                    .ok_or_else(|| GetVeError::Storage("invalid tarball target".to_string()))?,
+            )
+        }
+    } else {
+        default_final_dir
+    };
+    let rootless_dir = final_dir.parent().ok_or_else(|| {
+        GetVeError::Storage(format!(
+            "tarball target '{}' has no parent directory",
+            final_dir.display()
+        ))
+    })?;
+    if !rootless_dir.exists() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(rootless_dir)?;
+    }
 
-    let staging = tempfile::tempdir_in(&rootless_dir)?;
+    let staging = tempfile::tempdir_in(rootless_dir)?;
     extract_tar_safely(&plan.local_file, staging.path())?;
 
-    let final_dir = rootless_dir.join(&plan.app_id);
     let mut notes = Vec::new();
     let restore_point = if final_dir.is_dir() {
         let prev_version = plan
@@ -883,11 +1456,39 @@ pub fn execute_rollback(
                 ));
             }
 
-            let apps_dir = paths.applications_dir();
-            fs::create_dir_all(&apps_dir)?;
-            let target = apps_dir.join(format!("{}.AppImage", app.id));
-            atomic_copy_executable(&canonical_file, &apps_dir, &target)?;
-            let desktop = write_appimage_desktop_entry(paths, &app.id, &app.name, &target)?;
+            let target = if !rp.installed_path.as_os_str().is_empty() {
+                validate_safe_user_install_path(
+                    &rp.installed_path,
+                    &paths.home_dir,
+                    PackageFormat::Appimage,
+                )?
+            } else {
+                paths
+                    .applications_dir()
+                    .join(format!("{}.AppImage", app.id))
+            };
+            let apps_dir = target.parent().ok_or_else(|| {
+                GetVeError::Storage(format!(
+                    "rollback target '{}' has no parent directory",
+                    target.display()
+                ))
+            })?;
+            if !apps_dir.exists() {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(apps_dir)?;
+            }
+            validate_safe_user_dir(apps_dir, &paths.home_dir, "rollback target directory")?;
+            atomic_copy_executable(&canonical_file, apps_dir, &target)?;
+            let existing_desktop = find_existing_appimage_desktop_entry(&app.id, &target, paths);
+            let written_desktop = if existing_desktop.is_none() {
+                Some(write_appimage_desktop_entry(
+                    paths, &app.id, &app.name, &target,
+                )?)
+            } else {
+                None
+            };
             fs::remove_dir_all(&canonical_backup)?;
 
             notes.push(format!(
@@ -895,7 +1496,14 @@ pub fn execute_rollback(
                 rp.version,
                 target.display()
             ));
-            notes.push(format!("updated desktop entry at {}", desktop.display()));
+            if let Some(existing) = existing_desktop {
+                notes.push(format!(
+                    "preserved existing desktop entry at {}",
+                    existing.display()
+                ));
+            } else if let Some(desktop) = written_desktop {
+                notes.push(format!("updated desktop entry at {}", desktop.display()));
+            }
             Ok((target, notes))
         }
         PackageFormat::Tarball => {
@@ -1004,11 +1612,37 @@ fn backup_appimage_before_replace(
 }
 
 fn atomic_copy_executable(src: &Path, parent_dir: &Path, target: &Path) -> Result<()> {
-    let tmp = NamedTempFile::new_in(parent_dir)?;
-    fs::copy(src, tmp.path())?;
+    let mut src_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(LINUX_O_NOFOLLOW)
+        .open(src)?;
+    let src_meta = src_file.metadata()?;
+    if !src_meta.is_file() {
+        return Err(GetVeError::Storage(format!(
+            "refusing to install '{}': not a regular file",
+            src.display()
+        )));
+    }
+    let mut tmp = NamedTempFile::new_in(parent_dir)?;
+    io::copy(&mut src_file, tmp.as_file_mut())?;
+    tmp.as_file().sync_all()?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
     tmp.persist(target).map_err(|err| err.error)?;
     Ok(())
+}
+
+fn find_existing_appimage_desktop_entry(
+    app_id: &str,
+    target: &Path,
+    paths: &XdgPaths,
+) -> Option<PathBuf> {
+    let own_desktop_name = format!("getve-{app_id}.desktop");
+    find_existing_desktop_entry_for_target(
+        &paths.desktop_entries_dir(),
+        target,
+        &paths.home_dir,
+        Some(own_desktop_name.as_str()),
+    )
 }
 
 fn write_appimage_desktop_entry(
@@ -1166,7 +1800,13 @@ fn extract_tar_safely(archive_path: &Path, dest: &Path) -> Result<()> {
     }
 }
 
-fn extract_xz_tar_streaming(file: File, dest: &Path) -> Result<()> {
+fn extract_xz_tar_streaming(mut file: File, dest: &Path) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+
+    crate::host::validate_xz_dict_size_reader(&mut file, MAX_XZ_TAR_DICT_BYTES)
+        .map_err(|e| GetVeError::Storage(format!("xz archive header rejected: {e}")))?;
+    file.seek(SeekFrom::Start(0))?;
+
     let (pipe_reader, pipe_writer) = io::pipe()?;
     let decompress_handle = std::thread::spawn(move || -> Result<()> {
         let mut reader = BufReader::new(file);
@@ -1387,6 +2027,7 @@ mod tests {
             elevation_command: None,
             rootless_command: None,
             target_paths: Vec::new(),
+            preserved_desktop_entry: None,
         };
 
         let outcome = execute_install(&plan, &paths).unwrap();
@@ -1442,6 +2083,7 @@ mod tests {
             elevation_command: None,
             rootless_command: None,
             target_paths: Vec::new(),
+            preserved_desktop_entry: None,
         };
 
         let outcome = execute_install(&plan, &paths).unwrap();
@@ -1644,6 +2286,7 @@ mod tests {
             elevation_command: None,
             rootless_command: None,
             target_paths: Vec::new(),
+            preserved_desktop_entry: None,
         };
         let zst_out = execute_install(&zst_plan, &paths).unwrap();
         assert!(zst_out.installed_path.unwrap().join("bin/ztool").exists());
@@ -1681,6 +2324,7 @@ mod tests {
             elevation_command: None,
             rootless_command: None,
             target_paths: Vec::new(),
+            preserved_desktop_entry: None,
         };
         let bz2_out = execute_install(&bz2_plan, &paths).unwrap();
         assert!(bz2_out.installed_path.unwrap().join("bin/btool").exists());
@@ -1717,6 +2361,7 @@ mod tests {
             elevation_command: None,
             rootless_command: None,
             target_paths: Vec::new(),
+            preserved_desktop_entry: None,
         };
         assert!(matches!(
             execute_install(&bad_plan, &paths),
@@ -1823,6 +2468,7 @@ mod tests {
             ]),
             rootless_command: None,
             target_paths: Vec::new(),
+            preserved_desktop_entry: None,
         };
         let err = execute_install(&plan, &paths).unwrap_err();
         assert!(matches!(err, GetVeError::ChecksumMismatch { .. }));
@@ -1871,5 +2517,683 @@ mod tests {
         ensure_private_staging_dir(&staging).unwrap();
         let mode = fs::metadata(&staging).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn appimage_target_resolution_priority_and_home_safety_validation() {
+        let tmp = TempDir::new().unwrap();
+        let paths = XdgPaths::from_root(tmp.path());
+        fs::create_dir_all(&paths.home_dir).unwrap();
+        fs::set_permissions(&paths.home_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Priority 3 (fallback): ~/Applications/<id>.AppImage
+        let default_target = resolve_appimage_target_path("joplin", None, None, &paths).unwrap();
+        assert_eq!(
+            default_target,
+            paths.applications_dir().join("joplin.AppImage")
+        );
+
+        // Priority 2 (global default_appimage_dir): <global_dir>/<id>.AppImage
+        let custom_global = paths.home_dir.join("MyAppImages");
+        fs::create_dir_all(&custom_global).unwrap();
+        fs::set_permissions(&custom_global, fs::Permissions::from_mode(0o755)).unwrap();
+        let global_target =
+            resolve_appimage_target_path("joplin", None, Some(&custom_global), &paths).unwrap();
+        assert_eq!(global_target, custom_global.join("joplin.AppImage"));
+
+        // Priority 1a (per-app directory install_path overrides global default_appimage_dir)
+        let per_app_dir = paths.home_dir.join("CustomPerApp");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&per_app_dir)
+            .unwrap();
+        let dir_target = resolve_appimage_target_path(
+            "joplin",
+            Some(&per_app_dir),
+            Some(&custom_global),
+            &paths,
+        )
+        .unwrap();
+        assert_eq!(dir_target, per_app_dir.join("joplin.AppImage"));
+
+        // Priority 1b (adopted exact .AppImage file overrides global default_appimage_dir)
+        let joplin_dir = paths.home_dir.join(".joplin");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&joplin_dir)
+            .unwrap();
+        let adopted_file = joplin_dir.join("Joplin.AppImage");
+        fs::write(&adopted_file, b"existing-joplin-v1").unwrap();
+        fs::set_permissions(&adopted_file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let exact_target = resolve_appimage_target_path(
+            "joplin-appimage",
+            Some(&adopted_file),
+            Some(&custom_global),
+            &paths,
+        )
+        .unwrap();
+        assert_eq!(exact_target, adopted_file);
+
+        // Tilde expansion under $HOME works too.
+        let tilde_target = resolve_appimage_target_path(
+            "joplin-appimage",
+            Some(Path::new("~/.joplin/Joplin.AppImage")),
+            Some(&custom_global),
+            &paths,
+        )
+        .unwrap();
+        assert_eq!(tilde_target, adopted_file);
+
+        // $HOME safety validation rejects outside-$HOME, .., symlinks, world-writable, sticky, and dotfiles.
+        let outside_dir = tmp.path().join("outside-home");
+        fs::create_dir_all(&outside_dir).unwrap();
+        assert!(validate_safe_user_dir(&outside_dir, &paths.home_dir, "test").is_err());
+        assert!(validate_safe_user_dir(Path::new("/etc"), &paths.home_dir, "test").is_err());
+        assert!(
+            validate_safe_user_dir(Path::new("~/../outside"), &paths.home_dir, "test").is_err()
+        );
+        assert!(validate_safe_user_dir(Path::new("~root/Apps"), &paths.home_dir, "test").is_err());
+
+        let ww_dir = paths.home_dir.join("world-writable");
+        fs::create_dir_all(&ww_dir).unwrap();
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_safe_user_dir(&ww_dir, &paths.home_dir, "test").is_err());
+
+        let sticky_dir = paths.home_dir.join("sticky-dir");
+        fs::create_dir_all(&sticky_dir).unwrap();
+        fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1755)).unwrap();
+        assert!(validate_safe_user_dir(&sticky_dir, &paths.home_dir, "test").is_err());
+
+        let sym_escape = paths.home_dir.join("sym-escape");
+        symlink(&outside_dir, &sym_escape).unwrap();
+        assert!(validate_safe_user_dir(&sym_escape, &paths.home_dir, "test").is_err());
+        assert!(
+            validate_safe_user_dir(&sym_escape.join("nested"), &paths.home_dir, "test").is_err()
+        );
+
+        assert!(
+            validate_safe_user_install_path(
+                Path::new("~/.bashrc"),
+                &paths.home_dir,
+                PackageFormat::Appimage
+            )
+            .is_err()
+        );
+        assert!(
+            validate_safe_user_install_path(
+                Path::new("~/.joplin/.hidden.AppImage"),
+                &paths.home_dir,
+                PackageFormat::Appimage
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn adopted_appimage_updates_and_rolls_back_atomically_in_place() {
+        let tmp = TempDir::new().unwrap();
+        let paths = XdgPaths::from_root(tmp.path());
+        let joplin_dir = paths.home_dir.join(".joplin");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&joplin_dir)
+            .unwrap();
+        let adopted_file = joplin_dir.join("Joplin.AppImage");
+        fs::write(&adopted_file, b"old-joplin-3.7.26").unwrap();
+        fs::set_permissions(&adopted_file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let new_dl = tmp.path().join("Joplin-3.7.27.AppImage");
+        fs::write(&new_dl, b"new-joplin-3.7.27").unwrap();
+
+        let app = AppConfig {
+            schema_version: crate::config::CURRENT_SCHEMA_VERSION,
+            id: "joplin-appimage".to_string(),
+            name: "Joplin".to_string(),
+            source_type: crate::config::SourceType::DirectUrl,
+            source_url: "https://example.org/Joplin.AppImage".to_string(),
+            custom_headers: std::collections::BTreeMap::new(),
+            follow_redirects: true,
+            discovery: crate::config::DiscoveryConfig::default(),
+            verification: crate::config::VerificationConfig::default(),
+            package: crate::config::PackageConfig {
+                format: PackageFormat::Appimage,
+                installed_package_name: None,
+                track_only: false,
+                download_dir: None,
+            },
+        };
+        let artifact = DownloadArtifact {
+            file_path: new_dl,
+            version: "3.7.27".to_string(),
+            download_url: Url::parse("https://example.org/Joplin-3.7.27.AppImage").unwrap(),
+            bytes_written: 17,
+            verification: VerificationStatus::Skipped,
+            artifact_sha256: None,
+        };
+        let host = HostCapabilities {
+            distro_name: "Linux".to_string(),
+            has_dnf: false,
+            has_zypper: false,
+            has_rpm: false,
+            has_apt: false,
+            has_dpkg_query: false,
+            has_pacman: false,
+            has_flatpak: false,
+            has_sudo: false,
+            has_pkexec: false,
+        };
+
+        let plan = build_install_plan_with_paths(
+            &app,
+            &artifact,
+            Some("3.7.26".to_string()),
+            &host,
+            &paths,
+            ElevationMethod::Pkexec,
+            Some(&adopted_file),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.target_paths[0], adopted_file);
+
+        let outcome = execute_install(&plan, &paths).unwrap();
+        assert_eq!(
+            outcome.installed_path.as_deref(),
+            Some(adopted_file.as_path())
+        );
+        assert_eq!(fs::read(&adopted_file).unwrap(), b"new-joplin-3.7.27");
+        let rp = outcome
+            .restore_point
+            .expect("restore point saved for adopted file");
+        assert_eq!(rp.version, "3.7.26");
+        assert_eq!(rp.installed_path, adopted_file);
+
+        // Rollback restores the exact adopted file in place.
+        let (restored_path, _) = execute_rollback(&app, &rp, &paths).unwrap();
+        assert_eq!(restored_path, adopted_file);
+        assert_eq!(fs::read(&adopted_file).unwrap(), b"old-joplin-3.7.26");
+    }
+
+    #[test]
+    fn validate_safe_user_paths_rejects_canonical_symlink_to_forbidden_home_subpaths() {
+        let tmp = TempDir::new().unwrap();
+        let paths = XdgPaths::from_root(tmp.path());
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&paths.home_dir)
+            .unwrap();
+
+        // Create sensitive directories under $HOME: ~/.ssh/sub, ~/.local/bin, ~/.config/autostart
+        let ssh_sub = paths.home_dir.join(".ssh/sub");
+        let local_bin = paths.home_dir.join(".local/bin");
+        let autostart = paths.home_dir.join(".config/autostart");
+        for dir in [&ssh_sub, &local_bin, &autostart] {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(dir)
+                .unwrap();
+        }
+
+        // Create symlinked intermediate directories pointing to sensitive targets:
+        // ~/x -> ~/.ssh, ~/loc -> ~/.local, ~/cfg -> ~/.config
+        let sym_ssh = paths.home_dir.join("x");
+        let sym_local = paths.home_dir.join("loc");
+        let sym_config = paths.home_dir.join("cfg");
+        symlink(paths.home_dir.join(".ssh"), &sym_ssh).unwrap();
+        symlink(paths.home_dir.join(".local"), &sym_local).unwrap();
+        symlink(paths.home_dir.join(".config"), &sym_config).unwrap();
+
+        // Existing real dir reached through ~/x -> ~/.ssh must be rejected by canonical check.
+        assert!(validate_safe_user_dir(&sym_ssh.join("sub"), &paths.home_dir, "test").is_err());
+        assert!(
+            validate_safe_user_install_path(
+                &sym_ssh.join("sub/Evil.AppImage"),
+                &paths.home_dir,
+                PackageFormat::Appimage
+            )
+            .is_err()
+        );
+        // Non-existent nested subdir under ~/x -> ~/.ssh must also be rejected.
+        assert!(
+            validate_safe_user_install_path(
+                &sym_ssh.join("nested/Evil.AppImage"),
+                &paths.home_dir,
+                PackageFormat::Appimage
+            )
+            .is_err()
+        );
+        // ~/loc/bin -> ~/.local/bin and ~/cfg/autostart -> ~/.config/autostart must be rejected.
+        assert!(
+            validate_safe_user_install_path(
+                &sym_local.join("bin/Tool.AppImage"),
+                &paths.home_dir,
+                PackageFormat::Appimage
+            )
+            .is_err()
+        );
+        assert!(
+            validate_safe_user_install_path(
+                &sym_config.join("autostart/Startup.AppImage"),
+                &paths.home_dir,
+                PackageFormat::Appimage
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn adopted_appimage_preserves_existing_desktop_entry_without_creating_duplicate() {
+        let tmp = TempDir::new().unwrap();
+        let paths = XdgPaths::from_root(tmp.path());
+        let joplin_dir = paths.home_dir.join(".joplin");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&joplin_dir)
+            .unwrap();
+        let adopted_file = joplin_dir.join("Joplin.AppImage");
+        fs::write(&adopted_file, b"old-joplin-3.7.26").unwrap();
+        fs::set_permissions(&adopted_file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let desktop_dir = paths.desktop_entries_dir();
+        fs::create_dir_all(&desktop_dir).unwrap();
+        let existing_desktop = desktop_dir.join("appimagekit-joplin.desktop");
+        let original_desktop_contents = "[Desktop Entry]\n\
+            Type=Application\n\
+            Name=Joplin\n\
+            Exec=env APPIMAGELAUNCHER_DISABLE=TRUE \"~/.joplin/Joplin.AppImage\" %u\n\
+            Icon=appimagekit-joplin\n";
+        fs::write(&existing_desktop, original_desktop_contents).unwrap();
+
+        let new_dl = tmp.path().join("Joplin-3.7.27.AppImage");
+        fs::write(&new_dl, b"new-joplin-3.7.27").unwrap();
+
+        let app = AppConfig {
+            schema_version: crate::config::CURRENT_SCHEMA_VERSION,
+            id: "joplin-appimage".to_string(),
+            name: "Joplin".to_string(),
+            source_type: crate::config::SourceType::DirectUrl,
+            source_url: "https://example.org/Joplin.AppImage".to_string(),
+            custom_headers: std::collections::BTreeMap::new(),
+            follow_redirects: true,
+            discovery: crate::config::DiscoveryConfig::default(),
+            verification: crate::config::VerificationConfig::default(),
+            package: crate::config::PackageConfig {
+                format: PackageFormat::Appimage,
+                installed_package_name: None,
+                track_only: false,
+                download_dir: None,
+            },
+        };
+        let artifact = DownloadArtifact {
+            file_path: new_dl,
+            version: "3.7.27".to_string(),
+            download_url: Url::parse("https://example.org/Joplin-3.7.27.AppImage").unwrap(),
+            bytes_written: 17,
+            verification: VerificationStatus::Skipped,
+            artifact_sha256: None,
+        };
+        let host = HostCapabilities {
+            distro_name: "Linux".to_string(),
+            has_dnf: false,
+            has_zypper: false,
+            has_rpm: false,
+            has_apt: false,
+            has_dpkg_query: false,
+            has_pacman: false,
+            has_flatpak: false,
+            has_sudo: false,
+            has_pkexec: false,
+        };
+
+        let plan = build_install_plan_with_paths(
+            &app,
+            &artifact,
+            Some("3.7.26".to_string()),
+            &host,
+            &paths,
+            ElevationMethod::Pkexec,
+            Some(&adopted_file),
+            None,
+        )
+        .unwrap();
+
+        // Install plan must omit getve-<id>.desktop and note the preserved entry.
+        let getve_desktop = desktop_dir.join("getve-joplin-appimage.desktop");
+        assert_eq!(plan.target_paths, vec![adopted_file.clone()]);
+        assert!(!plan.target_paths.contains(&getve_desktop));
+        assert_eq!(
+            plan.preserved_desktop_entry.as_ref(),
+            Some(&existing_desktop)
+        );
+
+        // Execution updates the AppImage in place, does NOT create getve-<id>.desktop,
+        // and leaves the existing .desktop file completely untouched.
+        let outcome = execute_install(&plan, &paths).unwrap();
+        assert_eq!(
+            outcome.installed_path.as_deref(),
+            Some(adopted_file.as_path())
+        );
+        assert_eq!(fs::read(&adopted_file).unwrap(), b"new-joplin-3.7.27");
+        assert!(
+            !getve_desktop.exists(),
+            "must not create duplicate getve-<id>.desktop when existing launcher points to target"
+        );
+        assert_eq!(
+            fs::read_to_string(&existing_desktop).unwrap(),
+            original_desktop_contents
+        );
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|n| n.contains("preserved existing desktop entry"))
+        );
+
+        // Rollback also preserves the existing .desktop entry without creating a duplicate.
+        let rp = outcome.restore_point.expect("restore point saved");
+        let (restored_path, rb_notes) = execute_rollback(&app, &rp, &paths).unwrap();
+        assert_eq!(restored_path, adopted_file);
+        assert!(!getve_desktop.exists());
+        assert_eq!(
+            fs::read_to_string(&existing_desktop).unwrap(),
+            original_desktop_contents
+        );
+        assert!(
+            rb_notes
+                .iter()
+                .any(|n| n.contains("preserved existing desktop entry"))
+        );
+
+        // $HOME/ and TryExec= resolution also match the existing launcher.
+        let try_exec_contents = "[Desktop Entry]\nType=Application\nName=Joplin\nTryExec=$HOME/.joplin/Joplin.AppImage\n";
+        fs::write(&existing_desktop, try_exec_contents).unwrap();
+        let plan_try_exec = build_install_plan_with_paths(
+            &app,
+            &artifact,
+            Some("3.7.26".to_string()),
+            &host,
+            &paths,
+            ElevationMethod::Pkexec,
+            Some(&adopted_file),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan_try_exec.target_paths, vec![adopted_file]);
+        assert_eq!(
+            plan_try_exec.preserved_desktop_entry.as_ref(),
+            Some(&existing_desktop)
+        );
+    }
+
+    #[test]
+    fn fresh_appimage_install_creates_desktop_entry_and_skips_hidden_or_own_entries() {
+        let tmp = TempDir::new().unwrap();
+        let paths = XdgPaths::from_root(tmp.path());
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&paths.home_dir)
+            .unwrap();
+
+        let src = tmp.path().join("fresh-1.0.0.AppImage");
+        fs::write(&src, b"#!/bin/sh\necho fresh-1.0.0\n").unwrap();
+
+        let app = AppConfig {
+            schema_version: crate::config::CURRENT_SCHEMA_VERSION,
+            id: "fresh-app".to_string(),
+            name: "Fresh App".to_string(),
+            source_type: crate::config::SourceType::DirectUrl,
+            source_url: "https://example.org/fresh-1.0.0.AppImage".to_string(),
+            custom_headers: std::collections::BTreeMap::new(),
+            follow_redirects: true,
+            discovery: crate::config::DiscoveryConfig::default(),
+            verification: crate::config::VerificationConfig::default(),
+            package: crate::config::PackageConfig {
+                format: PackageFormat::Appimage,
+                installed_package_name: None,
+                track_only: false,
+                download_dir: None,
+            },
+        };
+        let artifact = DownloadArtifact {
+            file_path: src,
+            version: "1.0.0".to_string(),
+            download_url: Url::parse("https://example.org/fresh-1.0.0.AppImage").unwrap(),
+            bytes_written: 27,
+            verification: VerificationStatus::Skipped,
+            artifact_sha256: None,
+        };
+        let host = HostCapabilities {
+            distro_name: "Linux".to_string(),
+            has_dnf: false,
+            has_zypper: false,
+            has_rpm: false,
+            has_apt: false,
+            has_dpkg_query: false,
+            has_pacman: false,
+            has_flatpak: false,
+            has_sudo: false,
+            has_pkexec: false,
+        };
+
+        let expected_target = paths.applications_dir().join("fresh-app.AppImage");
+        let expected_desktop = paths.desktop_entries_dir().join("getve-fresh-app.desktop");
+
+        // Hidden=true and NoDisplay=true entries pointing to the same path must be ignored.
+        fs::create_dir_all(paths.desktop_entries_dir()).unwrap();
+        fs::write(
+            paths.desktop_entries_dir().join("hidden-fresh.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Hidden\nHidden=true\nExec=\"{}\" %U\n",
+                expected_target.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            paths.desktop_entries_dir().join("nodisplay-fresh.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=NoDisplay\nNoDisplay=true\nExec=\"{}\" %F\n",
+                expected_target.display()
+            ),
+        )
+        .unwrap();
+
+        let plan = build_install_plan_with_paths(
+            &app,
+            &artifact,
+            None,
+            &host,
+            &paths,
+            ElevationMethod::Pkexec,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.target_paths,
+            vec![expected_target.clone(), expected_desktop.clone()]
+        );
+        assert!(plan.preserved_desktop_entry.is_none());
+
+        let outcome = execute_install(&plan, &paths).unwrap();
+        assert_eq!(
+            outcome.installed_path.as_deref(),
+            Some(expected_target.as_path())
+        );
+        assert!(expected_desktop.exists());
+        assert!(
+            fs::read_to_string(&expected_desktop)
+                .unwrap()
+                .contains("Name=Fresh App")
+        );
+
+        // Subsequent update when getve-<id>.desktop is the only non-hidden entry still updates it.
+        let mut updated_app = app;
+        updated_app.name = "Fresh App Renamed".to_string();
+        let plan_update = build_install_plan_with_paths(
+            &updated_app,
+            &artifact,
+            Some("1.0.0".to_string()),
+            &host,
+            &paths,
+            ElevationMethod::Pkexec,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_update.target_paths,
+            vec![expected_target, expected_desktop.clone()]
+        );
+        assert!(plan_update.preserved_desktop_entry.is_none());
+
+        execute_install(&plan_update, &paths).unwrap();
+        assert!(
+            fs::read_to_string(&expected_desktop)
+                .unwrap()
+                .contains("Name=Fresh App Renamed")
+        );
+    }
+
+    #[test]
+    fn tar_xz_rejects_oversized_dictionary_before_decompression_and_extracts_valid_xz() {
+        let tmp = TempDir::new().unwrap();
+        let paths = XdgPaths::from_root(tmp.path());
+
+        // Valid .tar.xz extracts cleanly.
+        let tar_bytes = build_sample_tar_bytes("bin/xztool");
+        let mut xz_bytes = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&tar_bytes);
+            lzma_rs::xz_compress(&mut cursor, &mut xz_bytes).unwrap();
+        }
+        let valid_xz_path = tmp.path().join("xztool.tar.xz");
+        fs::write(&valid_xz_path, &xz_bytes).unwrap();
+
+        let valid_plan = InstallPlan {
+            app_id: "xztool".to_string(),
+            app_name: "XZTool".to_string(),
+            format: PackageFormat::Tarball,
+            current_version: None,
+            new_version: "1.0.0".to_string(),
+            download_url: Url::parse("https://example.org/xztool.tar.xz").unwrap(),
+            local_file: valid_xz_path,
+            verification: VerificationStatus::Skipped,
+            artifact_sha256: None,
+            capability: InstallCapability::InstallableRootless,
+            elevation_method: None,
+            elevation_command: None,
+            rootless_command: None,
+            target_paths: Vec::new(),
+            preserved_desktop_entry: None,
+        };
+        let out = execute_install(&valid_plan, &paths).unwrap();
+        assert!(out.installed_path.unwrap().join("bin/xztool").exists());
+
+        // Crafted .tar.xz declaring 96 MiB LZMA2 dict (prop = 29 > 64 MiB cap) is rejected
+        // immediately before lzma_rs::xz_decompress is invoked.
+        let mut oversized_xz = Vec::new();
+        oversized_xz.extend_from_slice(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]);
+        oversized_xz.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        oversized_xz.extend_from_slice(&[
+            0x02, 0x00, 0x21, 0x01, 29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        let bad_xz_path = tmp.path().join("bomb.tar.xz");
+        fs::write(&bad_xz_path, &oversized_xz).unwrap();
+
+        let bad_plan = InstallPlan {
+            app_id: "bombtool".to_string(),
+            app_name: "BombTool".to_string(),
+            format: PackageFormat::Tarball,
+            current_version: None,
+            new_version: "1.0.0".to_string(),
+            download_url: Url::parse("https://example.org/bomb.tar.xz").unwrap(),
+            local_file: bad_xz_path,
+            verification: VerificationStatus::Skipped,
+            artifact_sha256: None,
+            capability: InstallCapability::InstallableRootless,
+            elevation_method: None,
+            elevation_command: None,
+            rootless_command: None,
+            target_paths: Vec::new(),
+            preserved_desktop_entry: None,
+        };
+        let err = execute_install(&bad_plan, &paths).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn hardening_checks_nonexistent_dir_ancestors_invalid_ids_and_symlink_copy() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let unsafe_mid = home.join("shared");
+        let safe_child = unsafe_mid.join("apps");
+        fs::create_dir_all(&safe_child).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&unsafe_mid, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&safe_child, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Non-existent target under safe_child must still fail because ancestor `shared` is 0777.
+        let nested_new = safe_child.join("new-subdir");
+        let err = validate_safe_user_dir(&nested_new, &home, "install_path").unwrap_err();
+        assert!(
+            err.to_string().contains("shared"),
+            "unexpected error: {err}"
+        );
+
+        // Restore permissions so TempDir cleanup is clean.
+        fs::set_permissions(&unsafe_mid, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_safe_user_dir(&nested_new, &home, "install_path").is_ok());
+
+        // install_appimage and install_tarball reject invalid app_id at entry.
+        let paths = XdgPaths::from_root(&home);
+        let dummy = tmp.path().join("dummy.AppImage");
+        fs::write(&dummy, b"bin").unwrap();
+        let bad_appimage_plan = InstallPlan {
+            app_id: "../escape".to_string(),
+            app_name: "Bad".to_string(),
+            format: PackageFormat::Appimage,
+            current_version: None,
+            new_version: "1.0".to_string(),
+            download_url: Url::parse("https://example.org/a.AppImage").unwrap(),
+            local_file: dummy.clone(),
+            verification: VerificationStatus::Skipped,
+            artifact_sha256: None,
+            capability: InstallCapability::InstallableRootless,
+            elevation_method: None,
+            elevation_command: None,
+            rootless_command: None,
+            target_paths: Vec::new(),
+            preserved_desktop_entry: None,
+        };
+        assert!(matches!(
+            execute_install(&bad_appimage_plan, &paths),
+            Err(GetVeError::ConfigInvalid(_))
+        ));
+
+        let bad_tar_plan = InstallPlan {
+            format: PackageFormat::Tarball,
+            ..bad_appimage_plan
+        };
+        assert!(matches!(
+            execute_install(&bad_tar_plan, &paths),
+            Err(GetVeError::ConfigInvalid(_))
+        ));
+
+        // atomic_copy_executable rejects symlink sources via O_NOFOLLOW.
+        let sym_src = tmp.path().join("link.AppImage");
+        symlink(&dummy, &sym_src).unwrap();
+        let target = home.join("installed.AppImage");
+        assert!(atomic_copy_executable(&sym_src, &home, &target).is_err());
     }
 }

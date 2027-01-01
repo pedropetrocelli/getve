@@ -53,6 +53,40 @@ pub async fn pick_download_directory(initial: Option<&Path>) -> Result<Option<Pa
     Ok(dialog.pick_folder().await.map(|f| f.path().to_path_buf()))
 }
 
+/// Opens a folder picker for the global Default AppImage Directory or per-app install folder.
+pub async fn pick_install_directory(
+    title: &str,
+    initial: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let mut dialog = AsyncFileDialog::new().set_title(title);
+    if let Some(dir) = initial
+        && dir.exists()
+    {
+        dialog = dialog.set_directory(dir);
+    }
+    Ok(dialog.pick_folder().await.map(|f| f.path().to_path_buf()))
+}
+
+/// Opens a file picker to adopt an existing local `.AppImage` file.
+pub async fn pick_existing_appimage_file(initial: Option<&Path>) -> Result<Option<PathBuf>> {
+    let mut dialog = AsyncFileDialog::new()
+        .set_title("Select Existing AppImage to Adopt")
+        .add_filter("AppImage", &["AppImage", "appimage"]);
+    if let Some(path) = initial {
+        let dir = if path.is_dir() {
+            Some(path)
+        } else {
+            path.parent()
+        };
+        if let Some(d) = dir
+            && d.exists()
+        {
+            dialog = dialog.set_directory(d);
+        }
+    }
+    Ok(dialog.pick_file().await.map(|f| f.path().to_path_buf()))
+}
+
 /// Opens a save dialog via XDG Desktop Portal and writes a full GetVe backup JSON file.
 pub async fn save_full_backup_file(suggested_name: &str, json: &str) -> Result<Option<PathBuf>> {
     let handle = AsyncFileDialog::new()

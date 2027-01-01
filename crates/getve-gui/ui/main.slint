@@ -5,6 +5,7 @@ import {
     CatalogRecipeRowData,
     ImportPreviewItem,
     InstallModalData,
+    ScannedAppRowData,
     SettingsData,
     TestPreviewData,
 } from "types.slint";
@@ -128,6 +129,20 @@ export component MainWindow inherits Window {
     in-out property <bool> repo-catalog-overwrite: false;
     in-out property <[CatalogRecipeRowData]> repo-catalog-rows: [];
     in-out property <int> repo-catalog-selected-count: 0;
+    in-out property <bool> repo-catalog-scan-mode: false;
+    in-out property <bool> repo-catalog-scan-running: false;
+    in-out property <int> repo-catalog-scan-total-count: 0;
+    in-out property <int> repo-catalog-scan-matching-count: 0;
+    in-out property <int> repo-catalog-scan-matched-count: 0;
+    in-out property <string> repo-catalog-scan-header-summary: "";
+    in-out property <bool> repo-catalog-scan-has-more: false;
+    in-out property <string> repo-catalog-scan-pagination-summary: "";
+    in-out property <string> repo-catalog-scan-search-query: "";
+    in-out property <bool> repo-catalog-scan-unlinked-only: true;
+    in-out property <bool> repo-catalog-scan-catalog-only: true;
+    in-out property <string> repo-catalog-scan-error: "";
+    in-out property <[ScannedAppRowData]> repo-catalog-scan-rows: [];
+    in-out property <int> repo-catalog-scan-selected-count: 0;
 
     // Callbacks wired in controller.rs
     callback filter-changed(string, int);
@@ -145,8 +160,10 @@ export component MainWindow inherits Window {
     callback test-extraction-clicked();
     callback save-form-clicked();
     callback pick-download-dir-clicked();
-    callback asset-preset-selected(int);
-    callback asset-regex-edited(string);
+    callback pick-install-file-clicked();
+    callback pick-install-dir-clicked();
+    callback install-path-edited(string);
+    callback source-url-edited(string);
 
     callback cancel-install-modal-clicked();
     callback confirm-install-modal-clicked();
@@ -178,6 +195,9 @@ export component MainWindow inherits Window {
     callback auto-install-mode-changed(int);
     callback save-catalog-url-clicked(string);
     callback reset-catalog-url-clicked();
+    callback browse-default-appimage-dir-clicked();
+    callback save-default-appimage-dir-clicked(string);
+    callback reset-default-appimage-dir-clicked();
     callback export-full-backup-clicked();
     callback import-full-backup-clicked();
     callback open-external-url(string);
@@ -188,6 +208,12 @@ export component MainWindow inherits Window {
     callback repo-catalog-filter-changed(string, int, bool);
     callback repo-catalog-toggle-select(string);
     callback repo-catalog-import-clicked(bool);
+    callback repo-catalog-scan-clicked();
+    callback repo-catalog-scan-back-clicked();
+    callback repo-catalog-scan-filter-changed(string, bool, bool);
+    callback repo-catalog-scan-show-more-clicked();
+    callback repo-catalog-scan-toggle-select(string);
+    callback repo-catalog-scan-import-clicked();
 
     VerticalLayout {
         spacing: 0px;
@@ -369,8 +395,10 @@ export component MainWindow inherits Window {
                 test-extraction-clicked => { root.test-extraction-clicked(); }
                 save-clicked => { root.save-form-clicked(); }
                 pick-download-dir-clicked => { root.pick-download-dir-clicked(); }
-                asset-preset-selected(idx) => { root.asset-preset-selected(idx); }
-                asset-regex-edited(text) => { root.asset-regex-edited(text); }
+                pick-install-file-clicked => { root.pick-install-file-clicked(); }
+                pick-install-dir-clicked => { root.pick-install-dir-clicked(); }
+                install-path-edited(text) => { root.install-path-edited(text); }
+                source-url-edited(text) => { root.source-url-edited(text); }
             }
 
             if root.active-view == 2: SettingsView {
@@ -392,6 +420,9 @@ export component MainWindow inherits Window {
                 auto-install-mode-changed(idx) => { root.auto-install-mode-changed(idx); }
                 save-catalog-url-clicked(url) => { root.save-catalog-url-clicked(url); }
                 reset-catalog-url-clicked => { root.reset-catalog-url-clicked(); }
+                browse-default-appimage-dir-clicked => { root.browse-default-appimage-dir-clicked(); }
+                save-default-appimage-dir-clicked(dir) => { root.save-default-appimage-dir-clicked(dir); }
+                reset-default-appimage-dir-clicked => { root.reset-default-appimage-dir-clicked(); }
                 export-full-backup-clicked => { root.export-full-backup-clicked(); }
                 import-full-backup-clicked => { root.import-full-backup-clicked(); }
             }
@@ -533,6 +564,20 @@ export component MainWindow inherits Window {
         overwrite <=> root.repo-catalog-overwrite;
         rows: root.repo-catalog-rows;
         selected-count: root.repo-catalog-selected-count;
+        scan-mode <=> root.repo-catalog-scan-mode;
+        scan-running: root.repo-catalog-scan-running;
+        scan-total-count: root.repo-catalog-scan-total-count;
+        scan-matching-count: root.repo-catalog-scan-matching-count;
+        scan-matched-count: root.repo-catalog-scan-matched-count;
+        scan-header-summary: root.repo-catalog-scan-header-summary;
+        scan-has-more: root.repo-catalog-scan-has-more;
+        scan-pagination-summary: root.repo-catalog-scan-pagination-summary;
+        scan-search-query <=> root.repo-catalog-scan-search-query;
+        scan-unlinked-only <=> root.repo-catalog-scan-unlinked-only;
+        scan-catalog-only <=> root.repo-catalog-scan-catalog-only;
+        scan-error-message: root.repo-catalog-scan-error;
+        scan-rows: root.repo-catalog-scan-rows;
+        scan-selected-count: root.repo-catalog-scan-selected-count;
 
         refresh-clicked => { root.refresh-repo-catalog-clicked(); }
         open-settings-clicked => { root.repo-catalog-open-settings-clicked(); }
@@ -540,5 +585,11 @@ export component MainWindow inherits Window {
         toggle-select-clicked(id) => { root.repo-catalog-toggle-select(id); }
         cancel-clicked => { root.repo-catalog-visible = false; }
         import-selected-clicked(ow) => { root.repo-catalog-import-clicked(ow); }
+        scan-installed-clicked => { root.repo-catalog-scan-clicked(); }
+        scan-back-clicked => { root.repo-catalog-scan-back-clicked(); }
+        scan-filter-changed(q, u, c) => { root.repo-catalog-scan-filter-changed(q, u, c); }
+        scan-show-more-clicked => { root.repo-catalog-scan-show-more-clicked(); }
+        scan-toggle-select-clicked(id) => { root.repo-catalog-scan-toggle-select(id); }
+        scan-import-selected-clicked => { root.repo-catalog-scan-import-clicked(); }
     }
 }

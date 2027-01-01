@@ -27,6 +27,7 @@ pub enum SourceType {
     JsonManifest,
     HtmlPage,
     DirectUrl,
+    AptRepo,
 }
 
 impl fmt::Display for SourceType {
@@ -36,6 +37,7 @@ impl fmt::Display for SourceType {
             Self::JsonManifest => write!(f, "json_manifest"),
             Self::HtmlPage => write!(f, "html_page"),
             Self::DirectUrl => write!(f, "direct_url"),
+            Self::AptRepo => write!(f, "apt_repo"),
         }
     }
 }
@@ -100,7 +102,7 @@ impl fmt::Display for ChecksumType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PackageFormat {
     Rpm,
@@ -165,6 +167,12 @@ pub struct DiscoveryConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes_jsonpath: Option<String>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apt_package_name: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apt_architecture: Option<String>,
+
     #[serde(default)]
     pub sort_by: SortBy,
 }
@@ -184,6 +192,8 @@ impl Default for DiscoveryConfig {
             download_url_jsonpath: None,
             json_filter: None,
             release_notes_jsonpath: None,
+            apt_package_name: None,
+            apt_architecture: None,
             sort_by: SortBy::SemverDesc,
         }
     }
@@ -398,6 +408,20 @@ impl AppConfig {
             }
         }
 
+        if let Some(pkg) = &self.discovery.apt_package_name {
+            validate_package_name(pkg)?;
+        }
+
+        if let Some(arch) = &self.discovery.apt_architecture {
+            validate_apt_architecture(arch)?;
+        }
+
+        if self.source_type == SourceType::AptRepo && self.discovery.apt_package_name.is_none() {
+            return Err(GetVeError::ConfigInvalid(
+                "discovery.apt_package_name is required for apt_repo".to_string(),
+            ));
+        }
+
         if let Some(pkg) = &self.package.installed_package_name {
             validate_package_name(pkg)?;
         }
@@ -414,6 +438,53 @@ pub fn detect_forge_kind(host: &str) -> Option<ForgeKind> {
         "codeberg.org" | "www.codeberg.org" => Some(ForgeKind::Codeberg),
         _ => None,
     }
+}
+
+/// Infers a generic `(SourceType, Option<ForgeKind>)` from a user-entered `source_url`
+/// for Simple mode without any vendor-specific scraping logic.
+pub fn infer_source_type_from_url(raw_url: &str) -> (SourceType, Option<ForgeKind>) {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return (SourceType::GitForge, None);
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path_lower = parsed.path().to_ascii_lowercase();
+
+    let is_direct_package_file = [
+        ".appimage",
+        ".rpm",
+        ".deb",
+        ".pkg.tar.zst",
+        ".flatpak",
+        ".tar.gz",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.bz2",
+        ".tgz",
+        ".txz",
+    ]
+    .iter()
+    .any(|ext| path_lower.ends_with(ext));
+
+    if let Some(forge) = detect_forge_kind(&host) {
+        if is_direct_package_file && path_lower.contains("/releases/download/") {
+            return (SourceType::DirectUrl, None);
+        }
+        return (SourceType::GitForge, Some(forge));
+    }
+
+    if path_lower.ends_with(".json") {
+        return (SourceType::JsonManifest, None);
+    }
+
+    if is_direct_package_file {
+        return (SourceType::DirectUrl, None);
+    }
+
+    if path_lower.ends_with("/packages") || path_lower.ends_with("/packages.gz") {
+        return (SourceType::AptRepo, None);
+    }
+
+    (SourceType::HtmlPage, None)
 }
 
 /// Returns default `allowed_domains` for a source. For `git_forge`, visibly populates
@@ -554,7 +625,7 @@ fn validate_url_scheme(url: &Url, field: &str, require_https: bool) -> Result<()
     Ok(())
 }
 
-fn validate_package_name(pkg: &str) -> Result<()> {
+pub(crate) fn validate_package_name(pkg: &str) -> Result<()> {
     if pkg.is_empty() {
         return Err(GetVeError::ConfigInvalid(
             "installed_package_name must not be empty".to_string(),
@@ -571,6 +642,23 @@ fn validate_package_name(pkg: &str) -> Result<()> {
     {
         return Err(GetVeError::ConfigInvalid(format!(
             "installed_package_name '{pkg}' contains invalid characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_apt_architecture(arch: &str) -> Result<()> {
+    if arch.is_empty() || arch.len() > 64 {
+        return Err(GetVeError::ConfigInvalid(
+            "apt_architecture must be 1..=64 characters".to_string(),
+        ));
+    }
+    if !arch
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(GetVeError::ConfigInvalid(format!(
+            "apt_architecture '{arch}' may only contain ASCII letters, digits, '-' and '_'"
         )));
     }
     Ok(())
@@ -657,6 +745,10 @@ struct PortableDiscoveryConfig<'a> {
     json_filter: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     release_notes_jsonpath: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apt_package_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apt_architecture: Option<&'a str>,
     #[serde(skip_serializing_if = "is_default_sort_by")]
     sort_by: SortBy,
 }
@@ -676,6 +768,8 @@ impl<'a> PortableDiscoveryConfig<'a> {
             download_url_jsonpath: cfg.download_url_jsonpath.as_deref(),
             json_filter: cfg.json_filter.as_deref(),
             release_notes_jsonpath: cfg.release_notes_jsonpath.as_deref(),
+            apt_package_name: cfg.apt_package_name.as_deref(),
+            apt_architecture: cfg.apt_architecture.as_deref(),
             sort_by: cfg.sort_by,
         }
     }
@@ -693,6 +787,8 @@ impl<'a> PortableDiscoveryConfig<'a> {
             && self.download_url_jsonpath.is_none()
             && self.json_filter.is_none()
             && self.release_notes_jsonpath.is_none()
+            && self.apt_package_name.is_none()
+            && self.apt_architecture.is_none()
             && self.sort_by == SortBy::default()
     }
 }
@@ -1171,5 +1267,66 @@ mod tests {
           "package": { "format": "rpm" }
         }"#;
         assert!(parse_import_json(relative_checksum).is_ok());
+    }
+
+    #[test]
+    fn parses_and_validates_apt_repo_config() {
+        let valid = r#"{
+          "schema_version": 1,
+          "name": "Example APT Package",
+          "source_type": "apt_repo",
+          "source_url": "https://repo.example.org/apt/dists/stable/main/binary-amd64/Packages.gz",
+          "discovery": {
+            "apt_package_name": "example-desktop",
+            "apt_architecture": "amd64"
+          },
+          "package": {
+            "format": "deb",
+            "installed_package_name": "example-desktop"
+          }
+        }"#;
+        let apps = parse_import_json(valid).expect("valid apt_repo config");
+        assert_eq!(apps[0].source_type, SourceType::AptRepo);
+        assert_eq!(apps[0].source_type.to_string(), "apt_repo");
+        assert_eq!(
+            apps[0].discovery.apt_package_name.as_deref(),
+            Some("example-desktop")
+        );
+        assert_eq!(apps[0].discovery.apt_architecture.as_deref(), Some("amd64"));
+        assert_eq!(
+            apps[0].verification.allowed_domains,
+            vec!["repo.example.org"]
+        );
+
+        let portable =
+            format_export_json_with_options(&apps, ExportOptions { portable: true }).unwrap();
+        assert!(portable.contains("\"apt_package_name\": \"example-desktop\""));
+        assert!(portable.contains("\"apt_architecture\": \"amd64\""));
+        let round_trip = parse_import_json(&portable).unwrap();
+        assert_eq!(round_trip, apps);
+
+        // Missing apt_package_name must fail validation.
+        let missing_pkg = r#"{
+          "schema_version": 1,
+          "name": "Missing APT Package",
+          "source_type": "apt_repo",
+          "source_url": "https://repo.example.org/apt/dists/stable/main/binary-amd64/Packages",
+          "package": { "format": "deb" }
+        }"#;
+        assert!(parse_import_json(missing_pkg).is_err());
+
+        // Invalid apt_architecture must fail validation.
+        let bad_arch = r#"{
+          "schema_version": 1,
+          "name": "Bad Arch",
+          "source_type": "apt_repo",
+          "source_url": "https://repo.example.org/apt/dists/stable/main/binary-amd64/Packages",
+          "discovery": {
+            "apt_package_name": "example-desktop",
+            "apt_architecture": "../amd64"
+          },
+          "package": { "format": "deb" }
+        }"#;
+        assert!(parse_import_json(bad_arch).is_err());
     }
 }

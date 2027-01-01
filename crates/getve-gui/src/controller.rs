@@ -8,39 +8,75 @@ use std::time::Duration;
 
 use anyhow::Result;
 use getve_core::{
-    AppAutomationAction, AppConfig, AppSummary, AutomationExecutionContext, AutomationRunReport,
-    BackupImportOptions, CatalogRecipeEntry, DEFAULT_RECIPE_CATALOG_URL, DashboardGroupBy,
-    DashboardSortOrder, DbusNotifier, ElevationMethod, ExportOptions, GetVeError, GetVeService,
-    GitForgeAssetPreset, InstallPlan, NotificationOutcome, RealSystemctl, TimerStatus,
-    UserSettings, apply_check_interval, resolve_cli_exec_path, sync_autostart, timer_status,
-    uninstall_timer,
+    AppAutomationAction, AppSummary, AutomationExecutionContext, AutomationRunReport,
+    BackupImportOptions, CATALOG_SCHEMA_VERSION, CatalogRecipeEntry, DEFAULT_RECIPE_CATALOG_URL,
+    DashboardGroupBy, DashboardSortOrder, DbusNotifier, ElevationMethod, ExportOptions, GetVeError,
+    GetVeService, InstallPlan, NotificationOutcome, RealSystemctl, RecipeCatalogIndex, ScannedApp,
+    TimerStatus, UserSettings, apply_check_interval, detect_appimage_version,
+    infer_source_type_from_url, is_appimage_path, resolve_cli_exec_path, sync_autostart,
+    timer_status, uninstall_timer, validate_safe_user_install_path,
 };
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, VecModel, Weak};
-use tokio::runtime::Runtime;
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel, Weak};
+use tokio::runtime::{Handle, Runtime};
 use tokio::sync::mpsc;
 
 use crate::dialogs;
 use crate::mapper::{
-    CachedAppEntry, UiIconCache, app_config_to_form, asset_preset_from_index,
-    asset_preset_to_index, auto_download_mode_from_index, auto_install_mode_from_index,
-    check_interval_from_index, empty_app_form, empty_install_modal, empty_test_preview,
-    form_to_app_config, group_by_from_index, host_summary, install_plan_to_modal,
-    package_format_from_index, package_format_to_index, parse_import_preview, prepare_catalog_rows,
-    prepare_dashboard_rows, running_test_preview, settings_to_view_with_desktop,
-    sort_order_from_index, test_error_to_preview, test_report_to_preview, theme_from_index,
-    theme_to_index,
+    CachedAppEntry, IconFingerprint, IconFingerprintMap, PreloadedIconData, PreparedScanResults,
+    SCAN_PAGE_SIZE, UiIconCache, allowed_icon_roots_for_home, app_config_to_form_with_state,
+    auto_download_mode_from_index, auto_install_mode_from_index, check_interval_from_index,
+    empty_app_form, empty_install_modal, empty_test_preview, forge_kind_to_index,
+    form_to_app_config, format_scan_header_summary, format_scan_pagination_summary,
+    group_by_from_index, host_summary, icon_file_fingerprint, install_plan_to_modal,
+    parse_import_preview, preload_icon_in, prepare_catalog_rows, prepare_dashboard_rows,
+    prepare_scan_results, prepare_scanned_app_page, running_test_preview,
+    settings_to_view_with_desktop, sort_order_from_index, source_type_to_index,
+    test_error_to_preview, test_report_to_preview, theme_from_index, theme_to_index,
 };
-use crate::tray::{TrayAction, TrayController, TrayEnableOutcome, compute_tray_status};
-use crate::ui::{CatalogRecipeRowData, ImportPreviewItem, MainWindow};
+use crate::tray::{
+    TRAY_RETRY_INTERVAL, TrayAction, TrayController, TrayEnableOutcome, compute_tray_status,
+    retry_tray_enable,
+};
+use crate::ui::{CatalogRecipeRowData, ImportPreviewItem, MainWindow, ScannedAppRowData};
 
-const TRAY_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+const TRAY_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const TRAY_MINIMIZED_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const TRAY_TOGGLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs tray attachment with retry and timeout strictly inside the owned Tokio runtime.
+///
+/// Safe to call from a non-Tokio thread (such as the Slint UI main thread): all `tokio::time::*`
+/// and async D-Bus calls happen inside `handle.block_on(async move { ... })` so a Tokio reactor
+/// and time driver are always active.
+fn block_on_tray_enable<F, Fut>(
+    handle: &Handle,
+    timeout: Duration,
+    retry_interval: Duration,
+    timeout_message: &str,
+    attempt: F,
+) -> TrayEnableOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = TrayEnableOutcome>,
+{
+    handle.block_on(async move {
+        retry_tray_enable(timeout, retry_interval, timeout_message, || true, attempt).await
+    })
+}
 
 thread_local! {
     static UI_ICON_CACHE: RefCell<UiIconCache> = RefCell::new(UiIconCache::default());
 }
 
-fn cached_row_icon(path: Option<&std::path::Path>) -> (slint::Image, bool) {
-    UI_ICON_CACHE.with(|cache| cache.borrow_mut().get_or_load(path))
+fn cached_row_icon_candidates(
+    candidates: &[PathBuf],
+    fallback: Option<&std::path::Path>,
+) -> (slint::Image, bool) {
+    UI_ICON_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_load_candidates(candidates, fallback)
+    })
 }
 
 struct GuiState {
@@ -49,11 +85,15 @@ struct GuiState {
     pending_plan: Mutex<Option<InstallPlan>>,
     queued_elevated_plans: Mutex<VecDeque<InstallPlan>>,
     cached_summaries: Mutex<Vec<AppSummary>>,
+    icon_fingerprints: Mutex<IconFingerprintMap>,
     sort_order: Mutex<DashboardSortOrder>,
     group_by: Mutex<DashboardGroupBy>,
     export_target_ids: Mutex<Vec<String>>,
     cached_catalog: Mutex<Vec<CatalogRecipeEntry>>,
     selected_catalog_ids: Mutex<HashSet<String>>,
+    cached_scan_results: Mutex<PreparedScanResults>,
+    selected_scan_recipe_ids: Mutex<HashSet<String>>,
+    scan_visible_limit: AtomicUsize,
     tray: Arc<TrayController>,
     tray_tx: mpsc::UnboundedSender<TrayAction>,
     minimize_to_tray: AtomicBool,
@@ -79,11 +119,15 @@ impl GuiState {
             pending_plan: Mutex::new(None),
             queued_elevated_plans: Mutex::new(VecDeque::new()),
             cached_summaries: Mutex::new(Vec::new()),
+            icon_fingerprints: Mutex::new(IconFingerprintMap::new()),
             sort_order: Mutex::new(sort_order),
             group_by: Mutex::new(group_by),
             export_target_ids: Mutex::new(Vec::new()),
             cached_catalog: Mutex::new(Vec::new()),
             selected_catalog_ids: Mutex::new(HashSet::new()),
+            cached_scan_results: Mutex::new(PreparedScanResults::default()),
+            selected_scan_recipe_ids: Mutex::new(HashSet::new()),
+            scan_visible_limit: AtomicUsize::new(SCAN_PAGE_SIZE),
             tray,
             tray_tx,
             minimize_to_tray: AtomicBool::new(minimize_to_tray),
@@ -104,7 +148,7 @@ impl GuiState {
         let global_errors = self.global_error_count.load(Ordering::SeqCst);
         let status = compute_tray_status(&summaries, is_downloading, global_errors);
         let tray = Arc::clone(&self.tray);
-        self.runtime.spawn(async move {
+        self.runtime.handle().spawn(async move {
             tray.update_status(status).await;
         });
     }
@@ -222,6 +266,7 @@ impl GuiState {
             self.service.host(),
             &tracked_ids,
             &selected_ids,
+            Some(&self.service.storage().paths().home_dir),
         );
         let selected_count = catalog
             .iter()
@@ -229,6 +274,65 @@ impl GuiState {
             .count() as i32;
         window.set_repo_catalog_selected_count(selected_count);
         window.set_repo_catalog_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+    }
+
+    fn apply_scan_rows(&self, window: &MainWindow) {
+        let query = window.get_repo_catalog_scan_search_query().to_string();
+        let unlinked_only = window.get_repo_catalog_scan_unlinked_only();
+        let catalog_only = window.get_repo_catalog_scan_catalog_only();
+        self.apply_scan_rows_with(window, &query, unlinked_only, catalog_only);
+    }
+
+    fn apply_scan_rows_with(
+        &self,
+        window: &MainWindow,
+        query: &str,
+        unlinked_only: bool,
+        catalog_only: bool,
+    ) {
+        let visible_limit = self
+            .scan_visible_limit
+            .load(Ordering::SeqCst)
+            .max(SCAN_PAGE_SIZE);
+        let page = {
+            let prepared = self
+                .cached_scan_results
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let selected_ids = self
+                .selected_scan_recipe_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            prepare_scanned_app_page(
+                &prepared,
+                query,
+                unlinked_only,
+                catalog_only,
+                &selected_ids,
+                visible_limit,
+            )
+        };
+
+        let header_summary = format_scan_header_summary(
+            page.shown_count,
+            page.total_matching,
+            page.total_detected,
+            page.catalog_matched_count,
+        );
+        let pagination_summary = if page.has_more {
+            format_scan_pagination_summary(page.shown_count, page.total_matching)
+        } else {
+            String::new()
+        };
+
+        window.set_repo_catalog_scan_total_count(page.total_detected as i32);
+        window.set_repo_catalog_scan_matching_count(page.total_matching as i32);
+        window.set_repo_catalog_scan_matched_count(page.catalog_matched_count as i32);
+        window.set_repo_catalog_scan_header_summary(header_summary.into());
+        window.set_repo_catalog_scan_has_more(page.has_more);
+        window.set_repo_catalog_scan_pagination_summary(pagination_summary.into());
+        window.set_repo_catalog_scan_selected_count(page.selected_count as i32);
+        window.set_repo_catalog_scan_rows(ModelRc::from(Rc::new(VecModel::from(page.rows))));
     }
 
     fn apply_cached_rows(&self, window: &MainWindow) {
@@ -240,7 +344,10 @@ impl GuiState {
         let entries: Vec<CachedAppEntry> = summaries
             .into_iter()
             .map(|summary| {
-                let (icon, has_icon) = cached_row_icon(summary.icon_path.as_deref());
+                let (icon, has_icon) = cached_row_icon_candidates(
+                    &summary.icon_candidates,
+                    summary.icon_path.as_deref(),
+                );
                 CachedAppEntry {
                     summary,
                     icon,
@@ -267,6 +374,10 @@ pub fn attach(
     // First-run Obtainium-style self-entry bootstrap (never re-adds once removed).
     let _ = service.ensure_self_bootstrapped();
 
+    // Constrain UI icon cache reads to this user's home directory and /usr/share.
+    let allowed_roots = allowed_icon_roots_for_home(&service.storage().paths().home_dir);
+    UI_ICON_CACHE.with(|cache| cache.borrow_mut().set_allowed_roots(allowed_roots));
+
     // Capture the live OS scheme before any explicit Palette override, then apply persisted theme.
     // Leaving Palette.color-scheme untouched in System mode preserves live OS tracking and falls
     // back to Dark whenever the portal reports ColorScheme.unknown.
@@ -284,25 +395,25 @@ pub fn attach(
     ));
 
     // Start the optional FreeDesktop StatusNotifierItem tray when enabled.
-    // When launched normally (without --minimized), register asynchronously with a short timeout
-    // so a hung D-Bus StatusNotifierWatcher can never stall GUI launch.
+    // When launched with `--minimized` (e.g. KDE Plasma autostart), poll within the owned Tokio
+    // runtime handle until StatusNotifierWatcher finishes starting or the timeout elapses.
+    // When launched normally (without --minimized), register asynchronously in the background
+    // so a slow or hung D-Bus StatusNotifierWatcher can never stall GUI launch.
     let mut should_show_window = true;
     if initial_settings.minimize_to_tray {
         if start_minimized {
-            let outcome = match runtime.block_on(tokio::time::timeout(
-                TRAY_STARTUP_TIMEOUT,
-                state.tray.enable(tray_tx),
-            )) {
-                Ok(out) => out,
-                Err(_) => TrayEnableOutcome::Unavailable(
-                    "Timed out waiting for system tray host (StatusNotifierWatcher). Opened normally."
-                        .to_string(),
-                ),
-            };
+            let outcome = block_on_tray_enable(
+                runtime.handle(),
+                TRAY_MINIMIZED_STARTUP_TIMEOUT,
+                TRAY_RETRY_INTERVAL,
+                "Timed out waiting for system tray host (StatusNotifierWatcher). Opened normally.",
+                || state.tray.enable(tray_tx.clone()),
+            );
             match outcome {
                 TrayEnableOutcome::Active | TrayEnableOutcome::AlreadyActive => {
                     should_show_window = false;
                 }
+                TrayEnableOutcome::Cancelled => {}
                 TrayEnableOutcome::Unavailable(reason) => {
                     state.set_desktop_status(reason, true);
                     window.set_toast_message(
@@ -314,27 +425,32 @@ pub fn attach(
         } else {
             let weak_tray = window.as_weak();
             let st_tray = Arc::clone(&state);
-            runtime.spawn(async move {
-                let outcome = match tokio::time::timeout(
-                    TRAY_STARTUP_TIMEOUT,
-                    st_tray.tray.enable(tray_tx),
-                )
-                .await
-                {
-                    Ok(out) => out,
-                    Err(_) => TrayEnableOutcome::Unavailable(
-                        "Timed out waiting for system tray host (StatusNotifierWatcher). Closing the window will exit GetVe normally."
-                            .to_string(),
-                    ),
-                };
+            runtime.handle().spawn(async move {
+                let outcome = st_tray
+                    .tray
+                    .enable_with_retry(
+                        tray_tx,
+                        TRAY_STARTUP_TIMEOUT,
+                        TRAY_RETRY_INTERVAL,
+                        "Timed out waiting for system tray host (StatusNotifierWatcher). Closing the window will exit GetVe normally.",
+                        &st_tray.minimize_to_tray,
+                    )
+                    .await;
                 match outcome {
                     TrayEnableOutcome::Active | TrayEnableOutcome::AlreadyActive => {
-                        st_tray.sync_tray_status_async();
-                        refresh_settings_async(weak_tray, st_tray, "", false);
+                        if st_tray.minimize_to_tray.load(Ordering::SeqCst) {
+                            st_tray.sync_tray_status_async();
+                            refresh_settings_async(weak_tray, st_tray, "", false);
+                        } else {
+                            st_tray.tray.disable().await;
+                        }
                     }
+                    TrayEnableOutcome::Cancelled => {}
                     TrayEnableOutcome::Unavailable(reason) => {
-                        st_tray.set_desktop_status(reason, true);
-                        refresh_settings_async(weak_tray, st_tray, "", false);
+                        if st_tray.minimize_to_tray.load(Ordering::SeqCst) {
+                            st_tray.set_desktop_status(reason, true);
+                            refresh_settings_async(weak_tray, st_tray, "", false);
+                        }
                     }
                 }
             });
@@ -400,7 +516,7 @@ pub fn attach(
             w.set_toast_is_error(false);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let res = st_cb.service.check_all().await;
                 let (automation, pending_plans) = match &res {
                     Ok(reports) => {
@@ -464,7 +580,7 @@ pub fn attach(
             w.set_busy(true);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let res = st_cb.service.check_app(&id).await;
                 let (automation, pending_plans) = match &res {
                     Ok(report) => {
@@ -526,7 +642,7 @@ pub fn attach(
             w.set_toast_is_error(false);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 st_cb.begin_download();
                 let res = st_cb.service.download_app(&id, None).await;
                 st_cb.end_download();
@@ -571,7 +687,7 @@ pub fn attach(
             w.set_toast_is_error(false);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 st_cb.begin_download();
                 let res = st_cb
                     .service
@@ -635,7 +751,7 @@ pub fn attach(
             let id = id.to_string();
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let id_for_task = id.clone();
                 let res =
@@ -674,7 +790,7 @@ pub fn attach(
             let id = id.to_string();
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let id_for_task = id.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -721,7 +837,7 @@ pub fn attach(
             w.set_toast_is_error(false);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let id_for_task = id.clone();
                 let res = tokio::task::spawn_blocking(move || svc.rollback_app(&id_for_task)).await;
@@ -793,7 +909,7 @@ pub fn attach(
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
             let app_id = plan.app_id.clone();
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || svc.commit_install(&plan)).await;
                 let _ = weak_cb.upgrade_in_event_loop(move |w| {
@@ -860,15 +976,20 @@ pub fn attach(
             let id = id.to_string();
             let weak_cb = weak.clone();
             let svc = Arc::clone(&st.service);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    let auto_dl = svc.get_app_auto_download(&id).unwrap_or(false);
-                    svc.get_app(&id).map(|app| (app, auto_dl))
+                    let app = svc.get_app(&id)?;
+                    let app_state = svc.get_app_state(&id).ok().flatten();
+                    Ok::<_, anyhow::Error>((app, app_state))
                 })
                 .await;
                 let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
-                    Ok(Ok((app, auto_dl))) => {
-                        w.set_app_form(app_config_to_form(&app, true, auto_dl));
+                    Ok(Ok((app, app_state))) => {
+                        w.set_app_form(app_config_to_form_with_state(
+                            &app,
+                            true,
+                            app_state.as_ref(),
+                        ));
                         w.set_test_preview(empty_test_preview());
                         w.set_form_error("".into());
                         w.set_form_saving(false);
@@ -887,46 +1008,125 @@ pub fn attach(
         });
     }
 
-    // Smart git_forge asset preset selector
+    // Auto-detect source type & forge kind in Simple mode as user enters Source URL
     {
         let weak = window.as_weak();
-        window.on_asset_preset_selected(move |idx| {
+        window.on_source_url_edited(move |text| {
             let Some(w) = weak.upgrade() else { return };
-            let preset = asset_preset_from_index(idx);
             let mut form = w.get_app_form();
-            form.asset_preset_index = idx;
-            if let Some(regex) = preset.asset_regex_for_host() {
-                form.asset_regex = regex.into();
+            if !form.advanced_mode {
+                let (st_inferred, fk_inferred) = infer_source_type_from_url(text.as_str());
+                form.source_type_index = source_type_to_index(st_inferred);
+                form.forge_kind_index = forge_kind_to_index(fk_inferred);
+                w.set_app_form(form);
             }
-            if let Some(fmt) = preset.package_format() {
-                form.package_format_index = package_format_to_index(fmt);
+        });
+    }
+
+    // Track local install path edits to toggle optional Installed Version input for AppImage adoption
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_install_path_edited(move |text| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut form = w.get_app_form();
+            let trimmed = text.trim();
+            if form.package_format_index == 3 && !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let is_file_like = is_appimage_path(&p) || p.is_file();
+                form.show_adopted_version_input = is_file_like;
+                let paths = st.service.storage().paths();
+                if is_file_like
+                    && form.adopted_version.trim().is_empty()
+                    && let Some(ver) =
+                        detect_appimage_version(&p, &paths.desktop_entries_dir(), &paths.home_dir)
+                {
+                    form.adopted_version = ver.into();
+                }
+            } else {
+                form.show_adopted_version_input = false;
             }
             w.set_app_form(form);
         });
     }
 
-    // Switch preset dropdown to Custom Regex when Asset Regex is manually edited
+    // Pick existing local .AppImage file to adopt in place
     {
         let weak = window.as_weak();
-        window.on_asset_regex_edited(move |text| {
+        let st = Arc::clone(&state);
+        window.on_pick_install_file_clicked(move || {
             let Some(w) = weak.upgrade() else { return };
-            let mut form = w.get_app_form();
-            let current_preset = asset_preset_from_index(form.asset_preset_index);
-            if current_preset != GitForgeAssetPreset::Custom {
-                let expected = current_preset.asset_regex_for_host();
-                if expected.as_deref() != Some(text.trim()) {
-                    form.asset_preset_index = asset_preset_to_index(GitForgeAssetPreset::Custom);
-                }
+            let current = w.get_app_form().install_path.to_string();
+            let paths = st.service.storage().paths().clone();
+            let initial = if current.trim().is_empty() {
+                Some(paths.home_dir.clone())
             } else {
-                let detected = GitForgeAssetPreset::detect_for_host(
-                    Some(text.as_str()),
-                    package_format_from_index(form.package_format_index),
-                );
-                if detected != GitForgeAssetPreset::Custom {
-                    form.asset_preset_index = asset_preset_to_index(detected);
+                Some(PathBuf::from(current.trim()))
+            };
+            let weak_cb = weak.clone();
+            st.runtime.handle().spawn(async move {
+                let res = dialogs::pick_existing_appimage_file(initial.as_deref()).await;
+                let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
+                    Ok(Some(path)) => {
+                        let mut form = w.get_app_form();
+                        form.install_path = path.display().to_string().into();
+                        form.show_adopted_version_input = true;
+                        if let Some(ver) = detect_appimage_version(
+                            &path,
+                            &paths.desktop_entries_dir(),
+                            &paths.home_dir,
+                        ) {
+                            form.adopted_version = ver.into();
+                        } else {
+                            form.adopted_version = "".into();
+                        }
+                        w.set_app_form(form);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        w.set_form_error(format!("File dialog failed: {err}").into());
+                    }
+                });
+            });
+        });
+    }
+
+    // Pick custom per-app install directory (under $HOME)
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_pick_install_dir_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let current = w.get_app_form().install_path.to_string();
+            let initial = if current.trim().is_empty() {
+                Some(st.service.storage().paths().applications_dir())
+            } else {
+                let p = PathBuf::from(current.trim());
+                if p.is_dir() {
+                    Some(p)
+                } else {
+                    p.parent().map(PathBuf::from)
                 }
-            }
-            w.set_app_form(form);
+            };
+            let weak_cb = weak.clone();
+            st.runtime.handle().spawn(async move {
+                let res =
+                    dialogs::pick_install_directory("Select Install Directory", initial.as_deref())
+                        .await;
+                let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
+                    Ok(Some(path)) => {
+                        let mut form = w.get_app_form();
+                        form.install_path = path.display().to_string().into();
+                        form.show_adopted_version_input = false;
+                        form.adopted_version = "".into();
+                        w.set_app_form(form);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        w.set_form_error(format!("Folder dialog failed: {err}").into());
+                    }
+                });
+            });
         });
     }
 
@@ -959,7 +1159,7 @@ pub fn attach(
 
             let weak_cb = weak.clone();
             let svc = Arc::clone(&st.service);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let res = svc.test_app_config(draft).await;
                 let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
                     Ok(report) => w.set_test_preview(test_report_to_preview(&report)),
@@ -978,6 +1178,8 @@ pub fn attach(
             let form = w.get_app_form();
             let is_edit = form.is_edit;
             let auto_download = form.auto_download;
+            let install_path_raw = form.install_path.trim().to_string();
+            let adopted_version_raw = form.adopted_version.trim().to_string();
             let cfg = match form_to_app_config(&form) {
                 Ok(c) => c,
                 Err(err) => {
@@ -985,16 +1187,50 @@ pub fn attach(
                     return;
                 }
             };
+            let supports_local_install_path = matches!(
+                cfg.package.format,
+                getve_core::PackageFormat::Appimage
+                    | getve_core::PackageFormat::Tarball
+                    | getve_core::PackageFormat::Binary
+            );
+            let install_path_opt = if supports_local_install_path && !install_path_raw.is_empty() {
+                let candidate = PathBuf::from(&install_path_raw);
+                if let Err(err) = validate_safe_user_install_path(
+                    &candidate,
+                    &st.service.storage().paths().home_dir,
+                    cfg.package.format,
+                ) {
+                    w.set_form_error(err.to_string().into());
+                    return;
+                }
+                Some(candidate)
+            } else {
+                None
+            };
+            let adopted_version_opt = if cfg.package.format == getve_core::PackageFormat::Appimage
+                && !adopted_version_raw.is_empty()
+            {
+                Some(adopted_version_raw)
+            } else {
+                None
+            };
             w.set_form_error("".into());
             w.set_form_saving(true);
 
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     let saved = svc.add_app(cfg, is_edit)?;
                     let _ = svc.set_app_auto_download(&saved.id, auto_download);
+                    if supports_local_install_path {
+                        svc.set_app_install_path(
+                            &saved.id,
+                            install_path_opt.as_deref(),
+                            adopted_version_opt.as_deref(),
+                        )?;
+                    }
                     Ok::<_, anyhow::Error>(saved)
                 })
                 .await;
@@ -1041,7 +1277,7 @@ pub fn attach(
                 Some(PathBuf::from(current.trim()))
             };
             let weak_cb = weak.clone();
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let res = dialogs::pick_download_directory(initial.as_deref()).await;
                 let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
                     Ok(Some(path)) => {
@@ -1081,7 +1317,7 @@ pub fn attach(
         let st = Arc::clone(&state);
         window.on_browse_import_file_clicked(move || {
             let weak_cb = weak.clone();
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let res = dialogs::pick_import_json_file().await;
                 let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
                     Ok(Some((_path, content))) => {
@@ -1121,7 +1357,7 @@ pub fn attach(
 
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res =
                     tokio::task::spawn_blocking(move || svc.import_json(&raw, overwrite)).await;
@@ -1189,7 +1425,7 @@ pub fn attach(
                 .clone();
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     svc.export_json_with_options(&ids, ExportOptions { portable })
@@ -1219,7 +1455,7 @@ pub fn attach(
             let Some(w) = weak.upgrade() else { return };
             w.set_export_busy(true);
             let weak_cb = weak.clone();
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let res = dialogs::save_export_json_file(&suggested_name, &json).await;
                 let _ = weak_cb.upgrade_in_event_loop(move |w| {
                     w.set_export_busy(false);
@@ -1272,7 +1508,7 @@ pub fn attach(
             let id = id.to_string();
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let id_clone = id.clone();
                 let res =
@@ -1319,7 +1555,7 @@ pub fn attach(
             }
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1357,7 +1593,7 @@ pub fn attach(
             }
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1395,7 +1631,7 @@ pub fn attach(
             }
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1431,7 +1667,7 @@ pub fn attach(
             w.set_busy(true);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let outcome = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1517,7 +1753,7 @@ pub fn attach(
             w.set_busy(true);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     uninstall_timer(svc.storage(), true, &RealSystemctl)
@@ -1558,7 +1794,7 @@ pub fn attach(
             w.set_busy(true);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let check_res = st_cb.service.check_all().await;
                 let (automation, pending_plans, notify_outcome) = match &check_res {
                     Ok(reports) => {
@@ -1633,7 +1869,7 @@ pub fn attach(
             let mode = auto_download_mode_from_index(idx);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1673,7 +1909,7 @@ pub fn attach(
             let mode = auto_install_mode_from_index(idx);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1713,7 +1949,7 @@ pub fn attach(
             st.minimize_to_tray.store(enabled, Ordering::SeqCst);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let save_res = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1745,9 +1981,27 @@ pub fn attach(
                 .await;
 
                 let tray_note = if enabled {
-                    match st_cb.tray.enable(st_cb.tray_tx.clone()).await {
-                        TrayEnableOutcome::Active | TrayEnableOutcome::AlreadyActive => None,
-                        TrayEnableOutcome::Unavailable(reason) => Some((reason, true)),
+                    match tokio::time::timeout(
+                        TRAY_TOGGLE_TIMEOUT,
+                        st_cb.tray.enable(st_cb.tray_tx.clone()),
+                    )
+                    .await
+                    {
+                        Ok(TrayEnableOutcome::Active | TrayEnableOutcome::AlreadyActive) => {
+                            if st_cb.minimize_to_tray.load(Ordering::SeqCst) {
+                                st_cb.sync_tray_status_async();
+                            } else {
+                                st_cb.tray.disable().await;
+                            }
+                            None
+                        }
+                        Ok(TrayEnableOutcome::Cancelled) => None,
+                        Ok(TrayEnableOutcome::Unavailable(reason)) => Some((reason, true)),
+                        Err(_) => Some((
+                            "Timed out waiting for system tray host (StatusNotifierWatcher). Closing the window will exit GetVe normally."
+                                .to_string(),
+                            true,
+                        )),
                     }
                 } else {
                     st_cb.tray.disable().await;
@@ -1796,7 +2050,7 @@ pub fn attach(
         window.on_start_at_login_toggled(move |enabled| {
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1869,7 +2123,7 @@ pub fn attach(
                 }
             };
             let weak_cb = weak.clone();
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let target = parsed.to_string();
                 let res = tokio::task::spawn_blocking(move || {
                     std::process::Command::new("xdg-open").arg(&target).spawn()
@@ -1889,6 +2143,178 @@ pub fn attach(
         });
     }
 
+    // Global Default AppImage Directory settings (strictly validated under $HOME)
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_browse_default_appimage_dir_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let current = w.get_settings_data().default_appimage_dir.to_string();
+            let initial = if current.trim().is_empty() {
+                let apps_dir = st.service.storage().paths().applications_dir();
+                if apps_dir.exists() {
+                    Some(apps_dir)
+                } else {
+                    Some(st.service.storage().paths().home_dir.clone())
+                }
+            } else {
+                Some(PathBuf::from(current.trim()))
+            };
+            let weak_cb = weak.clone();
+            let st_cb = Arc::clone(&st);
+            st.runtime.handle().spawn(async move {
+                let picked = dialogs::pick_install_directory(
+                    "Select Default AppImage Directory",
+                    initial.as_deref(),
+                )
+                .await;
+                let Some(path) = (match picked {
+                    Ok(Some(p)) => Some(p),
+                    Ok(None) => return,
+                    Err(err) => {
+                        let _ = weak_cb.upgrade_in_event_loop(move |w| {
+                            w.set_toast_message(format!("Folder dialog failed: {err}").into());
+                            w.set_toast_is_error(true);
+                        });
+                        return;
+                    }
+                }) else {
+                    return;
+                };
+                let svc = Arc::clone(&st_cb.service);
+                let save_path = path.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut settings = svc.get_settings().unwrap_or_default();
+                    settings.default_appimage_dir = Some(save_path);
+                    svc.save_settings(&settings)?;
+                    let reloaded = svc.get_settings()?;
+                    let timer = timer_status(svc.storage(), &RealSystemctl).ok();
+                    Ok::<_, anyhow::Error>((reloaded, timer))
+                })
+                .await;
+                let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
+                    Ok(Ok((settings, timer))) => {
+                        let msg = format!(
+                            "Default AppImage directory set to {}.",
+                            settings
+                                .default_appimage_dir
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "~/Applications".to_string())
+                        );
+                        st_cb.apply_settings_data(&w, &settings, timer.as_ref(), &msg, false);
+                        w.set_toast_message(msg.into());
+                        w.set_toast_is_error(false);
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("Invalid AppImage directory: {err}");
+                        w.set_toast_message(msg.into());
+                        w.set_toast_is_error(true);
+                    }
+                    Err(join_err) => {
+                        w.set_toast_message(
+                            format!("Failed to save AppImage directory: {join_err}").into(),
+                        );
+                        w.set_toast_is_error(true);
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_save_default_appimage_dir_clicked(move |raw| {
+            let trimmed = raw.trim().to_string();
+            let weak_cb = weak.clone();
+            let st_cb = Arc::clone(&st);
+            st.runtime.handle().spawn(async move {
+                let svc = Arc::clone(&st_cb.service);
+                let dir_opt = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(&trimmed))
+                };
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut settings = svc.get_settings().unwrap_or_default();
+                    settings.default_appimage_dir = dir_opt;
+                    svc.save_settings(&settings)?;
+                    let reloaded = svc.get_settings()?;
+                    let timer = timer_status(svc.storage(), &RealSystemctl).ok();
+                    Ok::<_, anyhow::Error>((reloaded, timer))
+                })
+                .await;
+                let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
+                    Ok(Ok((settings, timer))) => {
+                        let msg = match &settings.default_appimage_dir {
+                            Some(p) => {
+                                format!("Default AppImage directory set to {}.", p.display())
+                            }
+                            None => {
+                                "Default AppImage directory reset to ~/Applications.".to_string()
+                            }
+                        };
+                        st_cb.apply_settings_data(&w, &settings, timer.as_ref(), &msg, false);
+                        w.set_toast_message(msg.into());
+                        w.set_toast_is_error(false);
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("Invalid AppImage directory: {err}");
+                        w.set_toast_message(msg.into());
+                        w.set_toast_is_error(true);
+                    }
+                    Err(join_err) => {
+                        w.set_toast_message(
+                            format!("Failed to save AppImage directory: {join_err}").into(),
+                        );
+                        w.set_toast_is_error(true);
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_reset_default_appimage_dir_clicked(move || {
+            let weak_cb = weak.clone();
+            let st_cb = Arc::clone(&st);
+            st.runtime.handle().spawn(async move {
+                let svc = Arc::clone(&st_cb.service);
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut settings = svc.get_settings().unwrap_or_default();
+                    settings.default_appimage_dir = None;
+                    svc.save_settings(&settings)?;
+                    let timer = timer_status(svc.storage(), &RealSystemctl).ok();
+                    Ok::<_, anyhow::Error>((settings, timer))
+                })
+                .await;
+                let _ = weak_cb.upgrade_in_event_loop(move |w| match res {
+                    Ok(Ok((settings, timer))) => {
+                        let msg = "Default AppImage directory reset to ~/Applications.";
+                        st_cb.apply_settings_data(&w, &settings, timer.as_ref(), msg, false);
+                        w.set_toast_message(msg.into());
+                        w.set_toast_is_error(false);
+                    }
+                    Ok(Err(err)) => {
+                        w.set_toast_message(
+                            format!("Failed to reset AppImage directory: {err}").into(),
+                        );
+                        w.set_toast_is_error(true);
+                    }
+                    Err(join_err) => {
+                        w.set_toast_message(
+                            format!("Failed to reset AppImage directory: {join_err}").into(),
+                        );
+                        w.set_toast_is_error(true);
+                    }
+                });
+            });
+        });
+    }
+
     // Community recipe catalog URL settings (saved strictly locally; zero network fetch)
     {
         let weak = window.as_weak();
@@ -1897,7 +2323,7 @@ pub fn attach(
             let trimmed = url.trim().to_string();
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let url_for_save = trimmed.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -1939,7 +2365,7 @@ pub fn attach(
         window.on_reset_catalog_url_clicked(move || {
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
                     let mut settings = svc.get_settings().unwrap_or_default();
@@ -1978,7 +2404,7 @@ pub fn attach(
             w.set_busy(true);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let json_res =
                     tokio::task::spawn_blocking(move || svc.export_full_backup_json()).await;
@@ -2017,7 +2443,7 @@ pub fn attach(
             w.set_busy(true);
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let picked = dialogs::pick_full_backup_file().await;
                 let Some((path, content)) = (match picked {
                     Ok(Some(pair)) => Some(pair),
@@ -2056,14 +2482,20 @@ pub fn attach(
                             .store(settings.minimize_to_tray, Ordering::SeqCst);
                         if settings.minimize_to_tray {
                             match tokio::time::timeout(
-                                TRAY_STARTUP_TIMEOUT,
+                                TRAY_TOGGLE_TIMEOUT,
                                 st_cb.tray.enable(st_cb.tray_tx.clone()),
                             )
                             .await
                             {
                                 Ok(
                                     TrayEnableOutcome::Active | TrayEnableOutcome::AlreadyActive,
-                                ) => None,
+                                ) => {
+                                    if !st_cb.minimize_to_tray.load(Ordering::SeqCst) {
+                                        st_cb.tray.disable().await;
+                                    }
+                                    None
+                                }
+                                Ok(TrayEnableOutcome::Cancelled) => None,
                                 Ok(TrayEnableOutcome::Unavailable(reason)) => Some((reason, true)),
                                 Err(_) => Some((
                                     "Timed out waiting for system tray host after restore."
@@ -2140,6 +2572,15 @@ pub fn attach(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear();
+            *st.cached_scan_results
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = PreparedScanResults::default();
+            st.selected_scan_recipe_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            st.scan_visible_limit
+                .store(SCAN_PAGE_SIZE, Ordering::SeqCst);
             w.set_repo_catalog_search_query("".into());
             w.set_repo_catalog_format_filter(0);
             w.set_repo_catalog_installable_only(false);
@@ -2153,6 +2594,23 @@ pub fn attach(
             w.set_repo_catalog_rows(ModelRc::from(Rc::new(VecModel::from(Vec::<
                 CatalogRecipeRowData,
             >::new()))));
+            w.set_repo_catalog_scan_mode(false);
+            w.set_repo_catalog_scan_running(false);
+            w.set_repo_catalog_scan_total_count(0);
+            w.set_repo_catalog_scan_matching_count(0);
+            w.set_repo_catalog_scan_matched_count(0);
+            w.set_repo_catalog_scan_header_summary("".into());
+            w.set_repo_catalog_scan_has_more(false);
+            w.set_repo_catalog_scan_pagination_summary("".into());
+            w.set_repo_catalog_scan_search_query("".into());
+            w.set_repo_catalog_scan_unlinked_only(true);
+            w.set_repo_catalog_scan_catalog_only(true);
+            w.set_repo_catalog_scan_error("".into());
+            w.set_repo_catalog_scan_selected_count(0);
+            w.set_repo_catalog_scan_rows(ModelRc::from(Rc::new(VecModel::from(Vec::<
+                ScannedAppRowData,
+            >::new(
+            )))));
             w.set_repo_catalog_visible(true);
             fetch_catalog_async(w.as_weak(), Arc::clone(&st));
         });
@@ -2224,16 +2682,16 @@ pub fn attach(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let selected_apps: Vec<AppConfig> = st
+            let selected_entries: Vec<CatalogRecipeEntry> = st
                 .cached_catalog
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .iter()
                 .filter(|entry| selected_ids.contains(&entry.id))
-                .map(|entry| entry.app.clone())
+                .cloned()
                 .collect();
 
-            if selected_apps.is_empty() {
+            if selected_entries.is_empty() {
                 w.set_repo_catalog_error("Select at least one recipe to import.".into());
                 return;
             }
@@ -2243,16 +2701,16 @@ pub fn attach(
 
             let weak_cb = weak.clone();
             let st_cb = Arc::clone(&st);
-            st.runtime.spawn(async move {
+            st.runtime.handle().spawn(async move {
                 let svc = Arc::clone(&st_cb.service);
                 let res = tokio::task::spawn_blocking(move || {
-                    svc.import_catalog_recipes(&selected_apps, overwrite)
+                    svc.import_catalog_entries(&selected_entries, overwrite)
                 })
                 .await;
                 let _ = weak_cb.upgrade_in_event_loop(move |w| {
                     w.set_repo_catalog_importing(false);
                     match res {
-                        Ok(Ok(imported)) => {
+                        Ok(Ok((imported, adopted))) => {
                             st_cb
                                 .selected_catalog_ids
                                 .lock()
@@ -2260,9 +2718,17 @@ pub fn attach(
                                 .clear();
                             w.set_repo_catalog_selected_count(0);
                             w.set_repo_catalog_visible(false);
+                            let adopted_suffix = if adopted.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" Adopted {} existing local AppImage(s).", adopted.len())
+                            };
                             w.set_toast_message(
-                                format!("Imported {} recipe(s) from catalog.", imported.len())
-                                    .into(),
+                                format!(
+                                    "Imported {} recipe(s) from catalog.{adopted_suffix}",
+                                    imported.len()
+                                )
+                                .into(),
                             );
                             w.set_toast_is_error(false);
                             refresh_apps_async(w.as_weak(), st_cb);
@@ -2281,6 +2747,207 @@ pub fn attach(
         });
     }
 
+    // Local Scan Installed Apps wizard inside Add from Repo modal (strictly user-triggered)
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_repo_catalog_scan_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let entering_scan_mode = !w.get_repo_catalog_scan_mode();
+            w.set_repo_catalog_scan_mode(true);
+            w.set_repo_catalog_scan_error("".into());
+            if entering_scan_mode {
+                w.set_repo_catalog_scan_search_query("".into());
+            }
+            st.scan_visible_limit
+                .store(SCAN_PAGE_SIZE, Ordering::SeqCst);
+            st.selected_scan_recipe_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            w.set_repo_catalog_scan_selected_count(0);
+            run_local_scan_async(w.as_weak(), Arc::clone(&st));
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_repo_catalog_scan_back_clicked(move || {
+            if let Some(w) = weak.upgrade() {
+                w.set_repo_catalog_scan_mode(false);
+                w.set_repo_catalog_scan_error("".into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_repo_catalog_scan_filter_changed(move |query, unlinked_only, catalog_only| {
+            if let Some(w) = weak.upgrade() {
+                st.scan_visible_limit
+                    .store(SCAN_PAGE_SIZE, Ordering::SeqCst);
+                st.apply_scan_rows_with(&w, query.as_str(), unlinked_only, catalog_only);
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_repo_catalog_scan_show_more_clicked(move || {
+            if let Some(w) = weak.upgrade() {
+                st.scan_visible_limit
+                    .fetch_add(SCAN_PAGE_SIZE, Ordering::SeqCst);
+                st.apply_scan_rows(&w);
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_repo_catalog_scan_toggle_select(move |recipe_id| {
+            let id = recipe_id.trim().to_string();
+            if id.is_empty() {
+                return;
+            }
+            let (is_selected, selected_count) = {
+                let mut selected = st
+                    .selected_scan_recipe_ids
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let now_selected = if selected.remove(&id) {
+                    false
+                } else {
+                    selected.insert(id.clone());
+                    true
+                };
+                let prepared = st
+                    .cached_scan_results
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let count = selected
+                    .iter()
+                    .filter(|rid| prepared.selectable_recipe_ids.contains(*rid))
+                    .count();
+                (now_selected, count)
+            };
+            if let Some(w) = weak.upgrade() {
+                w.set_repo_catalog_scan_selected_count(selected_count as i32);
+                let model = w.get_repo_catalog_scan_rows();
+                if let Some(vec_model) =
+                    model.as_any().downcast_ref::<VecModel<ScannedAppRowData>>()
+                {
+                    for idx in 0..vec_model.row_count() {
+                        if let Some(mut row) = vec_model.row_data(idx)
+                            && row.matched_recipe_id.as_str() == id.as_str()
+                        {
+                            row.selected = row.can_select && is_selected;
+                            vec_model.set_row_data(idx, row);
+                        }
+                    }
+                } else {
+                    st.apply_scan_rows(&w);
+                }
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let st = Arc::clone(&state);
+        window.on_repo_catalog_scan_import_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let selected_ids = st
+                .selected_scan_recipe_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let selected_entries: Vec<CatalogRecipeEntry> = st
+                .cached_catalog
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|entry| selected_ids.contains(&entry.id))
+                .cloned()
+                .collect();
+            let scanned_snapshot: Vec<ScannedApp> = st
+                .cached_scan_results
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .app
+                        .matched_recipe_id
+                        .as_deref()
+                        .is_some_and(|id| selected_ids.contains(id))
+                })
+                .map(|entry| entry.app.clone())
+                .collect();
+
+            if selected_entries.is_empty() {
+                w.set_repo_catalog_scan_error("Select at least one matched app to import.".into());
+                return;
+            }
+
+            w.set_repo_catalog_scan_error("".into());
+            w.set_repo_catalog_importing(true);
+
+            let weak_cb = weak.clone();
+            let st_cb = Arc::clone(&st);
+            st.runtime.handle().spawn(async move {
+                let svc = Arc::clone(&st_cb.service);
+                let res = tokio::task::spawn_blocking(move || {
+                    svc.import_scanned_catalog_recipes(&selected_entries, &scanned_snapshot, false)
+                })
+                .await;
+                let _ = weak_cb.upgrade_in_event_loop(move |w| {
+                    w.set_repo_catalog_importing(false);
+                    match res {
+                        Ok(Ok((imported, adopted))) => {
+                            st_cb
+                                .selected_scan_recipe_ids
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clear();
+                            w.set_repo_catalog_scan_selected_count(0);
+                            w.set_repo_catalog_scan_mode(false);
+                            w.set_repo_catalog_visible(false);
+                            let linked_suffix = if adopted.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    " Pre-linked {} local AppImage path(s).",
+                                    adopted.len()
+                                )
+                            };
+                            w.set_toast_message(
+                                format!(
+                                    "Imported {} scanned app recipe(s) from catalog.{linked_suffix}",
+                                    imported.len()
+                                )
+                                .into(),
+                            );
+                            w.set_toast_is_error(false);
+                            refresh_apps_async(w.as_weak(), st_cb);
+                        }
+                        Ok(Err(err)) => {
+                            w.set_repo_catalog_scan_error(err.to_string().into());
+                        }
+                        Err(join_err) => {
+                            w.set_repo_catalog_scan_error(
+                                format!("Catalog import failed: {join_err}").into(),
+                            );
+                        }
+                    }
+                });
+            });
+        });
+    }
+
     Ok(should_show_window)
 }
 
@@ -2290,7 +2957,7 @@ fn spawn_tray_action_loop(
     mut tray_rx: mpsc::UnboundedReceiver<TrayAction>,
 ) {
     let rt = Arc::clone(&state.runtime);
-    rt.spawn(async move {
+    rt.handle().spawn(async move {
         while let Some(action) = tray_rx.recv().await {
             match action {
                 TrayAction::OpenWindow => {
@@ -2410,7 +3077,7 @@ fn open_export_modal(
         .unwrap_or_else(|p| p.into_inner()) = ids.clone();
     let portable = true;
     let rt = Arc::clone(&state.runtime);
-    rt.spawn(async move {
+    rt.handle().spawn(async move {
         let svc = Arc::clone(&state.service);
         let res = tokio::task::spawn_blocking(move || {
             svc.export_json_with_options(&ids, ExportOptions { portable })
@@ -2450,7 +3117,7 @@ fn fetch_catalog_async(weak: Weak<MainWindow>, state: Arc<GuiState>) {
         w.set_repo_catalog_disabled(false);
     }
     let rt = Arc::clone(&state.runtime);
-    rt.spawn(async move {
+    rt.handle().spawn(async move {
         let res = state.service.fetch_recipe_catalog().await;
         let _ = weak.upgrade_in_event_loop(move |w| {
             w.set_repo_catalog_loading(false);
@@ -2504,18 +3171,133 @@ fn fetch_catalog_async(weak: Weak<MainWindow>, state: Arc<GuiState>) {
     });
 }
 
+fn run_local_scan_async(weak: Weak<MainWindow>, state: Arc<GuiState>) {
+    let cached_recipes = state
+        .cached_catalog
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let generated_at = weak
+        .upgrade()
+        .map(|w| w.get_repo_catalog_generated_at().to_string())
+        .unwrap_or_default();
+    if let Some(w) = weak.upgrade() {
+        w.set_repo_catalog_scan_running(true);
+        w.set_repo_catalog_scan_error("".into());
+    }
+    let catalog_opt = if cached_recipes.is_empty() {
+        None
+    } else {
+        Some(RecipeCatalogIndex {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            generated_at,
+            recipes: cached_recipes,
+        })
+    };
+
+    let rt = Arc::clone(&state.runtime);
+    rt.handle().spawn(async move {
+        let svc = Arc::clone(&state.service);
+        let res = tokio::task::spawn_blocking(move || {
+            let scanned = svc.scan_installed_apps(catalog_opt.as_ref())?;
+            let recipes = catalog_opt
+                .as_ref()
+                .map(|c| c.recipes.as_slice())
+                .unwrap_or(&[]);
+            Ok::<PreparedScanResults, GetVeError>(prepare_scan_results(scanned, recipes))
+        })
+        .await;
+        let _ = weak.upgrade_in_event_loop(move |w| {
+            w.set_repo_catalog_scan_running(false);
+            match res {
+                Ok(Ok(prepared)) => {
+                    *state
+                        .cached_scan_results
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = prepared;
+                    state
+                        .scan_visible_limit
+                        .store(SCAN_PAGE_SIZE, Ordering::SeqCst);
+                    state.apply_scan_rows(&w);
+                }
+                Ok(Err(err)) => {
+                    w.set_repo_catalog_scan_error(format!("Local scan failed: {err}").into());
+                }
+                Err(join_err) => {
+                    w.set_repo_catalog_scan_error(
+                        format!("Local scan task failed: {join_err}").into(),
+                    );
+                }
+            }
+        });
+    });
+}
+
 fn refresh_apps_async(weak: Weak<MainWindow>, state: Arc<GuiState>) {
     let rt = Arc::clone(&state.runtime);
-    rt.spawn(async move {
+    rt.handle().spawn(async move {
         let svc = Arc::clone(&state.service);
-        let res = tokio::task::spawn_blocking(move || svc.list_summaries()).await;
+        let known_fps = state
+            .icon_fingerprints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let allowed_roots = allowed_icon_roots_for_home(&svc.storage().paths().home_dir);
+        let res = tokio::task::spawn_blocking(move || {
+            let summaries = svc.list_summaries()?;
+            let mut preloaded: Vec<(PathBuf, IconFingerprint, Option<PreloadedIconData>)> =
+                Vec::new();
+            let mut visited = HashSet::new();
+
+            for summary in &summaries {
+                let candidate_iter = summary
+                    .icon_candidates
+                    .iter()
+                    .chain(summary.icon_path.iter());
+                for path in candidate_iter {
+                    if !visited.insert(path.clone()) {
+                        continue;
+                    }
+                    let Some(fp) = icon_file_fingerprint(path) else {
+                        continue;
+                    };
+                    if let Some(&(cached_fp, cached_ok)) = known_fps.get(path)
+                        && cached_fp == fp
+                    {
+                        if cached_ok {
+                            break;
+                        }
+                        continue;
+                    }
+                    let decoded = preload_icon_in(path, &allowed_roots);
+                    let decoded_ok = decoded.is_some();
+                    preloaded.push((path.clone(), fp, decoded));
+                    if decoded_ok {
+                        break;
+                    }
+                }
+            }
+            Ok::<_, GetVeError>((summaries, preloaded))
+        })
+        .await;
         let _ = weak.upgrade_in_event_loop(move |w| match res {
-            Ok(Ok(summaries)) => {
+            Ok(Ok((summaries, preloaded))) => {
                 let active_icons: HashSet<PathBuf> = summaries
                     .iter()
-                    .filter_map(|s| s.icon_path.clone())
+                    .flat_map(|s| s.icon_candidates.iter().cloned().chain(s.icon_path.clone()))
                     .collect();
-                UI_ICON_CACHE.with(|cache| cache.borrow_mut().retain_active_paths(&active_icons));
+                let updated_fps = UI_ICON_CACHE.with(|cache| {
+                    let mut c = cache.borrow_mut();
+                    for (path, fp, data) in preloaded {
+                        c.insert_preloaded(path, fp, data);
+                    }
+                    c.retain_active_paths(&active_icons);
+                    c.live_fingerprints()
+                });
+                *state
+                    .icon_fingerprints
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = updated_fps;
                 *state
                     .cached_summaries
                     .lock()
@@ -2611,7 +3393,7 @@ fn refresh_settings_async(
 ) {
     let msg = status_msg.to_string();
     let rt = Arc::clone(&state.runtime);
-    rt.spawn(async move {
+    rt.handle().spawn(async move {
         let svc = Arc::clone(&state.service);
         let res = tokio::task::spawn_blocking(move || {
             let settings = svc.get_settings().unwrap_or_default();
@@ -2625,4 +3407,180 @@ fn refresh_settings_async(
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::runtime::{Handle, Runtime};
+
+    use super::block_on_tray_enable;
+    use crate::tray::TrayEnableOutcome;
+
+    #[test]
+    fn minimized_tray_startup_runs_tokio_timers_from_non_tokio_thread() {
+        let runtime = Arc::new(Runtime::new().expect("create Tokio runtime"));
+        let handle = runtime.handle().clone();
+
+        // Execute on a fresh OS thread with no entered Tokio runtime, matching the Slint main thread.
+        let outcome = std::thread::spawn(move || {
+            assert!(
+                Handle::try_current().is_err(),
+                "test thread must not have an ambient Tokio runtime"
+            );
+
+            block_on_tray_enable(
+                &handle,
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                "Timed out waiting for system tray host.",
+                || async {
+                    // Exercise both the Tokio time driver and task spawner inside the attempt.
+                    let spawned = tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        TrayEnableOutcome::Active
+                    });
+                    spawned.await.expect("spawned tray probe task")
+                },
+            )
+        })
+        .join()
+        .expect("minimized tray startup must not panic on a non-Tokio thread");
+
+        assert_eq!(outcome, TrayEnableOutcome::Active);
+    }
+
+    #[test]
+    fn minimized_tray_startup_retries_slow_status_notifier_watcher_from_non_tokio_thread() {
+        let runtime = Arc::new(Runtime::new().expect("create Tokio runtime"));
+        let handle = runtime.handle().clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_in_thread = Arc::clone(&attempts);
+
+        let outcome = std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+
+            block_on_tray_enable(
+                &handle,
+                Duration::from_secs(2),
+                Duration::from_millis(15),
+                "Timed out waiting for system tray host.",
+                move || {
+                    let counter = Arc::clone(&attempts_in_thread);
+                    async move {
+                        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n < 4 {
+                            TrayEnableOutcome::Unavailable(
+                                "StatusNotifierWatcher not yet registered".to_string(),
+                            )
+                        } else {
+                            TrayEnableOutcome::Active
+                        }
+                    }
+                },
+            )
+        })
+        .join()
+        .expect("slow tray host retry must not panic");
+
+        assert_eq!(outcome, TrayEnableOutcome::Active);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn minimized_tray_startup_times_out_cleanly_from_non_tokio_thread() {
+        let runtime = Arc::new(Runtime::new().expect("create Tokio runtime"));
+        let handle = runtime.handle().clone();
+
+        let outcome = std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+
+            block_on_tray_enable(
+                &handle,
+                Duration::from_millis(60),
+                Duration::from_millis(10),
+                "Timed out waiting for system tray host (StatusNotifierWatcher). Opened normally.",
+                std::future::pending::<TrayEnableOutcome>,
+            )
+        })
+        .join()
+        .expect("timeout path must not panic on a non-Tokio thread");
+
+        assert_eq!(
+            outcome,
+            TrayEnableOutcome::Unavailable(
+                "Timed out waiting for system tray host (StatusNotifierWatcher). Opened normally."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn minimized_tray_startup_returns_unavailable_when_host_never_appears() {
+        let runtime = Arc::new(Runtime::new().expect("create Tokio runtime"));
+        let handle = runtime.handle().clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_in_thread = Arc::clone(&attempts);
+
+        let outcome = std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+
+            block_on_tray_enable(
+                &handle,
+                Duration::from_millis(75),
+                Duration::from_millis(15),
+                "Timed out waiting for system tray host.",
+                move || {
+                    let counter = Arc::clone(&attempts_in_thread);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        TrayEnableOutcome::Unavailable("No tray host found".to_string())
+                    }
+                },
+            )
+        })
+        .join()
+        .expect("persistent unavailable path must not panic");
+
+        assert_eq!(
+            outcome,
+            TrayEnableOutcome::Unavailable("No tray host found".to_string())
+        );
+        assert!(
+            attempts.load(Ordering::SeqCst) >= 2,
+            "should poll multiple times before giving up"
+        );
+    }
+
+    #[test]
+    fn runtime_handle_spawn_executes_async_and_blocking_work_from_non_tokio_thread() {
+        let runtime = Arc::new(Runtime::new().expect("create Tokio runtime"));
+        let handle = runtime.handle().clone();
+
+        let value = std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            handle.spawn(async move {
+                let res = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    tokio::task::spawn_blocking(|| 42usize),
+                )
+                .await
+                .expect("timeout should not elapse")
+                .expect("spawn_blocking should succeed");
+                let _ = tx.send(res);
+            });
+
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("spawned task should reply")
+        })
+        .join()
+        .expect("handle.spawn from non-Tokio thread must not panic");
+
+        assert_eq!(value, 42);
+    }
 }

@@ -5,17 +5,18 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use getve_core::config::parse_import_json;
 use getve_core::{
-    AppConfig, AppStatus, AppSummary, AutoDownloadMode, AutoInstallMode, CURRENT_SCHEMA_VERSION,
-    CatalogFilter, CatalogRecipeEntry, CheckInterval, ChecksumType, DashboardGroupBy,
-    DashboardSortOrder, DiscoveryConfig, ForgeKind, GitForgeAssetPreset, HostCapabilities,
-    InstallCapability, InstallPlan, PackageConfig, PackageFormat, SortBy, SourceType, TestReport,
-    ThemePreference, TimerStatus, UserSettings, VerificationConfig, VerificationStatus, XdgPaths,
-    filter_catalog_recipes,
+    AppConfig, AppState, AppStatus, AppSummary, AutoDownloadMode, AutoInstallMode,
+    CURRENT_SCHEMA_VERSION, CatalogFilter, CatalogRecipeEntry, CheckInterval, ChecksumType,
+    DashboardGroupBy, DashboardSortOrder, DiscoveryConfig, ForgeKind, HostCapabilities,
+    InstallCapability, InstallPlan, PackageConfig, PackageFormat, ScannedApp, SortBy, SourceType,
+    TestReport, ThemePreference, TimerStatus, UserSettings, VerificationConfig, VerificationStatus,
+    XdgPaths, detect_existing_known_appimage, filter_catalog_recipes, infer_source_type_from_url,
+    is_appimage_path,
 };
 
 use crate::ui::{
     AppFormData, AppRowData, CatalogRecipeRowData, ImportPreviewItem, InstallModalData,
-    SettingsData, TestPreviewData,
+    ScannedAppRowData, SettingsData, TestPreviewData,
 };
 
 pub fn source_type_from_index(idx: i32) -> SourceType {
@@ -23,6 +24,8 @@ pub fn source_type_from_index(idx: i32) -> SourceType {
         0 => SourceType::GitForge,
         1 => SourceType::JsonManifest,
         2 => SourceType::HtmlPage,
+        3 => SourceType::DirectUrl,
+        4 => SourceType::AptRepo,
         _ => SourceType::DirectUrl,
     }
 }
@@ -33,6 +36,7 @@ pub fn source_type_to_index(st: SourceType) -> i32 {
         SourceType::JsonManifest => 1,
         SourceType::HtmlPage => 2,
         SourceType::DirectUrl => 3,
+        SourceType::AptRepo => 4,
     }
 }
 
@@ -58,6 +62,15 @@ pub fn forge_kind_to_index(fk: Option<ForgeKind>) -> i32 {
     }
 }
 
+/// Human-readable labels displayed in the Add/Edit form `Sort By` dropdown,
+/// aligned 1:1 with `sort_by_from_index` / `sort_by_to_index`.
+#[cfg(test)]
+pub const SORT_BY_LABELS: [&str; 3] = [
+    "Newest Version (Recommended)",
+    "Order Listed on Page",
+    "Alphabetical (Z → A)",
+];
+
 pub fn sort_by_from_index(idx: i32) -> SortBy {
     match idx {
         1 => SortBy::PageOrder,
@@ -72,6 +85,19 @@ pub fn sort_by_to_index(sb: SortBy) -> i32 {
         SortBy::PageOrder => 1,
         SortBy::LexicographicalDesc => 2,
     }
+}
+
+#[cfg(test)]
+pub fn sort_by_label(sb: SortBy) -> &'static str {
+    SORT_BY_LABELS[sort_by_to_index(sb) as usize]
+}
+
+#[cfg(test)]
+pub fn sort_by_from_label(label: &str) -> Option<SortBy> {
+    SORT_BY_LABELS
+        .iter()
+        .position(|&candidate| candidate == label)
+        .map(|idx| sort_by_from_index(idx as i32))
 }
 
 pub fn checksum_type_from_index(idx: i32) -> ChecksumType {
@@ -112,20 +138,6 @@ pub fn package_format_to_index(fmt: PackageFormat) -> i32 {
         PackageFormat::Tarball => 5,
         PackageFormat::Binary => 6,
     }
-}
-
-pub fn asset_preset_from_index(idx: i32) -> GitForgeAssetPreset {
-    GitForgeAssetPreset::ALL
-        .get(idx.max(0) as usize)
-        .copied()
-        .unwrap_or(GitForgeAssetPreset::Custom)
-}
-
-pub fn asset_preset_to_index(preset: GitForgeAssetPreset) -> i32 {
-    GitForgeAssetPreset::ALL
-        .iter()
-        .position(|&item| item == preset)
-        .unwrap_or(GitForgeAssetPreset::ALL.len() - 1) as i32
 }
 
 pub fn sort_order_from_index(idx: i32) -> DashboardSortOrder {
@@ -225,6 +237,7 @@ pub fn status_key(status: &AppStatus) -> &'static str {
         AppStatus::UpdateAvailable => "update_available",
         AppStatus::UpToDate => "up_to_date",
         AppStatus::NotInstalled => "not_installed",
+        AppStatus::InstalledVersionUnknown => "installed_version_unknown",
         AppStatus::DownloadOnly => "download_only",
         AppStatus::Held => "paused",
         AppStatus::Unknown => "unknown",
@@ -286,48 +299,209 @@ pub fn monogram_for_name(name: &str) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
+/// File metadata fingerprint `(modified_time, byte_len)` for cached icons.
+pub type IconFingerprint = (SystemTime, u64);
+
+/// Map of cached icon paths to `(fingerprint, decoded_ok)`.
+pub type IconFingerprintMap = HashMap<PathBuf, (IconFingerprint, bool)>;
+
 /// Cached icon entry tracking file metadata so unchanged icons are reused across refreshes.
 #[derive(Clone)]
 struct CachedIconEntry {
-    fingerprint: Option<(SystemTime, u64)>,
+    fingerprint: Option<IconFingerprint>,
     image: slint::Image,
     has_icon: bool,
+    last_used: u64,
 }
 
-/// Incremental UI icon cache that only evicts removed or changed icon paths.
-#[derive(Default)]
+/// Pre-read and (for rasters) pre-decoded icon data safe to send from a background
+/// thread to the Slint UI thread for `slint::Image` materialization.
+#[derive(Clone)]
+pub enum PreloadedIconData {
+    Svg(Vec<u8>),
+    Rgba {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
+}
+
+/// Incremental UI icon cache that only evicts removed or changed icon paths
+/// and caps total resident entries to `MAX_UI_ICON_CACHE_ENTRIES`.
 pub struct UiIconCache {
     entries: HashMap<PathBuf, CachedIconEntry>,
+    allowed_roots: Vec<PathBuf>,
+    access_seq: u64,
+}
+
+impl Default for UiIconCache {
+    fn default() -> Self {
+        Self::with_allowed_roots(default_allowed_icon_roots())
+    }
+}
+
+/// Maximum file size read when loading a local raster XDG app icon (2 MiB).
+const MAX_ICON_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum file size read when loading a local SVG XDG app icon (512 KiB).
+const MAX_SVG_ICON_BYTES: u64 = 512 * 1024;
+/// Maximum decoded pixel dimension accepted for raster icons.
+const MAX_ICON_DIMENSION: u32 = 2048;
+/// Maximum raster icon dimension kept in UI memory (larger rasters are downscaled).
+const MAX_ICON_DISPLAY_DIMENSION: u32 = 128;
+/// Maximum decoder allocation accepted for raster icons (32 MiB).
+const MAX_ICON_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum number of entries retained in `UiIconCache`.
+pub const MAX_UI_ICON_CACHE_ENTRIES: usize = 256;
+
+#[cfg(all(unix, any(target_arch = "arm", target_arch = "aarch64")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(unix, not(any(target_arch = "arm", target_arch = "aarch64"))))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+/// Returns the default allowed icon roots (`$HOME` when set, plus `/usr/share`).
+pub fn default_allowed_icon_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(2);
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        roots.push(PathBuf::from(home));
+    }
+    roots.push(PathBuf::from("/usr/share"));
+    roots
+}
+
+/// Returns allowed icon roots for an explicit user `home_dir` plus `/usr/share`.
+pub fn allowed_icon_roots_for_home(home_dir: &Path) -> Vec<PathBuf> {
+    vec![home_dir.to_path_buf(), PathBuf::from("/usr/share")]
 }
 
 impl UiIconCache {
+    pub fn with_allowed_roots(allowed_roots: Vec<PathBuf>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            allowed_roots,
+            access_seq: 0,
+        }
+    }
+
+    pub fn set_allowed_roots(&mut self, allowed_roots: Vec<PathBuf>) {
+        self.allowed_roots = allowed_roots;
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    fn insert_entry(
+        &mut self,
+        path: PathBuf,
+        fingerprint: (SystemTime, u64),
+        image: slint::Image,
+        has_icon: bool,
+    ) {
+        if !self.entries.contains_key(&path)
+            && self.entries.len() >= MAX_UI_ICON_CACHE_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        let seq = self.next_seq();
+        self.entries.insert(
+            path,
+            CachedIconEntry {
+                fingerprint: Some(fingerprint),
+                image,
+                has_icon,
+                last_used: seq,
+            },
+        );
+    }
+
+    /// Materializes a pre-read/pre-decoded icon on the Slint UI thread and stores it in the cache.
+    pub fn insert_preloaded(
+        &mut self,
+        path: PathBuf,
+        fingerprint: (SystemTime, u64),
+        preloaded: Option<PreloadedIconData>,
+    ) {
+        let (image, has_icon) = match preloaded.as_ref().and_then(materialize_preloaded_icon) {
+            Some(img) => (img, true),
+            None => (slint::Image::default(), false),
+        };
+        self.insert_entry(path, fingerprint, image, has_icon);
+    }
+
     pub fn get_or_load(&mut self, path: Option<&Path>) -> (slint::Image, bool) {
         let Some(p) = path else {
             return (slint::Image::default(), false);
         };
         let current_fp = icon_file_fingerprint(p);
-        if let Some(entry) = self.entries.get(p)
+        if current_fp.is_some()
+            && let Some(entry) = self.entries.get(p)
             && entry.fingerprint == current_fp
         {
-            return (entry.image.clone(), entry.has_icon);
+            let res = (entry.image.clone(), entry.has_icon);
+            let seq = self.next_seq();
+            if let Some(entry_mut) = self.entries.get_mut(p) {
+                entry_mut.last_used = seq;
+            }
+            return res;
         }
-        let (image, has_icon) = load_row_icon(Some(p));
-        self.entries.insert(
-            p.to_path_buf(),
-            CachedIconEntry {
-                fingerprint: current_fp,
-                image: image.clone(),
-                has_icon,
-            },
-        );
+        let Some(fp) = current_fp else {
+            self.entries.remove(p);
+            return (slint::Image::default(), false);
+        };
+        let (image, has_icon) = load_row_icon_in(Some(p), &self.allowed_roots);
+        self.insert_entry(p.to_path_buf(), fp, image.clone(), has_icon);
         (image, has_icon)
+    }
+
+    /// Tries each candidate icon path in priority order, returning the first one
+    /// that decodes cleanly. Falls back to `fallback` when `candidates` is empty.
+    pub fn get_or_load_candidates(
+        &mut self,
+        candidates: &[PathBuf],
+        fallback: Option<&Path>,
+    ) -> (slint::Image, bool) {
+        if candidates.is_empty() {
+            return self.get_or_load(fallback);
+        }
+        for path in candidates {
+            let (image, ok) = self.get_or_load(Some(path.as_path()));
+            if ok {
+                return (image, true);
+            }
+        }
+        (slint::Image::default(), false)
     }
 
     /// Retains unchanged active icon paths and evicts only removed or modified ones.
     pub fn retain_active_paths(&mut self, active_paths: &HashSet<PathBuf>) {
         self.entries.retain(|path, entry| {
-            active_paths.contains(path) && entry.fingerprint == icon_file_fingerprint(path)
+            if !active_paths.contains(path) {
+                return false;
+            }
+            let current_fp = icon_file_fingerprint(path);
+            current_fp.is_some() && entry.fingerprint == current_fp
         });
+    }
+
+    /// Returns a snapshot of currently cached valid file fingerprints and decode status
+    /// so background refresh tasks can skip re-reading unchanged icons.
+    pub fn live_fingerprints(&self) -> IconFingerprintMap {
+        self.entries
+            .iter()
+            .filter_map(|(path, entry)| {
+                entry
+                    .fingerprint
+                    .map(|fp| (path.clone(), (fp, entry.has_icon)))
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -341,20 +515,276 @@ impl UiIconCache {
     }
 }
 
-fn icon_file_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
+pub fn icon_file_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
     let modified = meta.modified().ok()?;
     Some((modified, meta.len()))
 }
 
-pub fn load_row_icon(path: Option<&Path>) -> (slint::Image, bool) {
+fn path_has_svg_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
+
+fn read_icon_bytes_capped(path: &Path, allowed_roots: &[PathBuf]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::path::Component;
+
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+
+    let sym_meta = std::fs::symlink_metadata(path).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return None;
+    }
+
+    let canon = std::fs::canonicalize(path).ok()?;
+    let within_allowed = allowed_roots.iter().any(|root| {
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            canon.starts_with(&canon_root)
+        } else {
+            canon.starts_with(root)
+        }
+    });
+    if !within_allowed {
+        return None;
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(UNIX_O_NOFOLLOW)
+            .open(&canon)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&canon).ok()?;
+
+    let open_meta = file.metadata().ok()?;
+    if !open_meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if open_meta.dev() != sym_meta.dev() || open_meta.ino() != sym_meta.ino() {
+            return None;
+        }
+    }
+
+    let cap = if path_has_svg_extension(path) || path_has_svg_extension(&canon) {
+        MAX_SVG_ICON_BYTES
+    } else {
+        MAX_ICON_FILE_BYTES
+    };
+    if open_meta.len() == 0 || open_meta.len() > cap {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity((open_meta.len() as usize).min(cap as usize));
+    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > cap {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+fn trim_leading_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let trimmed = trim_leading_ascii_ws(strip_utf8_bom(bytes));
+    if starts_with_ignore_ascii_case(trimmed, b"<svg")
+        || starts_with_ignore_ascii_case(trimmed, b"<?xml")
+        || starts_with_ignore_ascii_case(trimmed, b"<!doctype svg")
+    {
+        return true;
+    }
+    if trimmed.starts_with(b"<!--") {
+        let probe_len = trimmed.len().min(4096);
+        let probe = &trimmed[..probe_len];
+        return probe.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"));
+    }
+    false
+}
+
+fn sniff_raster_format(bytes: &[u8]) -> Option<image::ImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(image::ImageFormat::Png)
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(image::ImageFormat::Jpeg)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(image::ImageFormat::WebP)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(image::ImageFormat::Gif)
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        Some(image::ImageFormat::Ico)
+    } else if bytes.starts_with(b"BM") {
+        Some(image::ImageFormat::Bmp)
+    } else {
+        None
+    }
+}
+
+fn decode_raster_downscaled(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let format = sniff_raster_format(bytes)?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ICON_DIMENSION);
+    limits.max_image_height = Some(MAX_ICON_DIMENSION);
+    limits.max_alloc = Some(MAX_ICON_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let img = reader.decode().ok()?;
+    let (orig_w, orig_h) = (img.width(), img.height());
+    if orig_w == 0 || orig_h == 0 || orig_w > MAX_ICON_DIMENSION || orig_h > MAX_ICON_DIMENSION {
+        return None;
+    }
+
+    let scaled = if orig_w > MAX_ICON_DISPLAY_DIMENSION || orig_h > MAX_ICON_DISPLAY_DIMENSION {
+        img.resize(
+            MAX_ICON_DISPLAY_DIMENSION,
+            MAX_ICON_DISPLAY_DIMENSION,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+
+    let rgba = scaled.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height, rgba.into_raw()))
+}
+
+/// Reads and pre-decodes (for rasters) an icon file off the Slint UI thread.
+pub fn preload_icon_in(path: &Path, allowed_roots: &[PathBuf]) -> Option<PreloadedIconData> {
+    let bytes = read_icon_bytes_capped(path, allowed_roots)?;
+    if looks_like_svg(&bytes) {
+        if bytes.len() as u64 <= MAX_SVG_ICON_BYTES {
+            let svg_bytes = trim_leading_ascii_ws(strip_utf8_bom(&bytes));
+            return Some(PreloadedIconData::Svg(svg_bytes.to_vec()));
+        }
+        return None;
+    }
+
+    let (width, height, pixels) = decode_raster_downscaled(&bytes)?;
+    Some(PreloadedIconData::Rgba {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Converts `PreloadedIconData` into a `slint::Image` on the Slint UI thread.
+pub fn materialize_preloaded_icon(data: &PreloadedIconData) -> Option<slint::Image> {
+    match data {
+        PreloadedIconData::Svg(svg_bytes) => {
+            if svg_bytes.len() as u64 > MAX_SVG_ICON_BYTES {
+                return None;
+            }
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                slint::Image::load_from_svg_data(svg_bytes)
+            }));
+            match loaded {
+                Ok(Ok(img)) => Some(img),
+                _ => None,
+            }
+        }
+        PreloadedIconData::Rgba {
+            width,
+            height,
+            pixels,
+        } => {
+            let expected_len = (*width as usize)
+                .checked_mul(*height as usize)?
+                .checked_mul(4)?;
+            if *width == 0 || *height == 0 || pixels.len() != expected_len {
+                return None;
+            }
+            let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                pixels, *width, *height,
+            );
+            Some(slint::Image::from_rgba8(buffer))
+        }
+    }
+}
+
+fn decode_icon_bytes(bytes: &[u8]) -> Option<slint::Image> {
+    if looks_like_svg(bytes) {
+        if bytes.len() as u64 > MAX_SVG_ICON_BYTES {
+            return None;
+        }
+        let svg_bytes = trim_leading_ascii_ws(strip_utf8_bom(bytes));
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slint::Image::load_from_svg_data(svg_bytes)
+        }));
+        if let Ok(Ok(img)) = loaded {
+            return Some(img);
+        }
+    }
+
+    let (width, height, pixels) = decode_raster_downscaled(bytes)?;
+    let buffer =
+        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels, width, height);
+    Some(slint::Image::from_rgba8(buffer))
+}
+
+/// Loads a single icon file by sniffing its magic bytes / content rather than
+/// trusting its filename extension (handles e.g. SVG vendor icons saved as `.png`),
+/// enforcing containment within `allowed_roots`.
+pub fn load_row_icon_in(path: Option<&Path>, allowed_roots: &[PathBuf]) -> (slint::Image, bool) {
     let Some(p) = path else {
         return (slint::Image::default(), false);
     };
-    match slint::Image::load_from_path(p) {
-        Ok(img) => (img, true),
-        Err(_) => (slint::Image::default(), false),
+    let Some(bytes) = read_icon_bytes_capped(p, allowed_roots) else {
+        return (slint::Image::default(), false);
+    };
+    match decode_icon_bytes(&bytes) {
+        Some(img) => (img, true),
+        None => (slint::Image::default(), false),
     }
+}
+
+#[cfg(test)]
+pub fn load_row_icon_candidates_in(
+    candidates: &[PathBuf],
+    allowed_roots: &[PathBuf],
+) -> (slint::Image, bool) {
+    for path in candidates {
+        let (img, ok) = load_row_icon_in(Some(path.as_path()), allowed_roots);
+        if ok {
+            return (img, true);
+        }
+    }
+    (slint::Image::default(), false)
 }
 
 #[cfg(test)]
@@ -478,7 +908,9 @@ pub fn prepare_dashboard_rows(
             let mut installed = Vec::new();
             let mut not_installed = Vec::new();
             for entry in filtered {
-                if entry.summary.installed_version.is_some() {
+                if entry.summary.installed_version.is_some()
+                    || entry.summary.status == AppStatus::InstalledVersionUnknown
+                {
                     installed.push(entry);
                 } else {
                     not_installed.push(entry);
@@ -507,6 +939,7 @@ pub fn prepare_dashboard_rows(
                 (SourceType::JsonManifest, "JSON Manifest"),
                 (SourceType::HtmlPage, "HTML Page"),
                 (SourceType::DirectUrl, "Direct URL"),
+                (SourceType::AptRepo, "APT Repository"),
             ];
             for (src, label) in groups {
                 let mut items: Vec<&CachedAppEntry> = filtered
@@ -535,9 +968,71 @@ pub fn prepare_dashboard_rows(
     out
 }
 
+/// Returns `true` when editing `app` should open in Advanced mode because the
+/// entry uses custom discovery regex/selectors/JSONPaths, headers, verification,
+/// non-default sort/redirect/domain settings, or a non-auto-inferred source type.
+pub fn should_default_advanced_mode(app: &AppConfig) -> bool {
+    let (inferred_source, inferred_forge) = infer_source_type_from_url(&app.source_url);
+    if app.source_type != inferred_source {
+        return true;
+    }
+    if app.source_type == SourceType::GitForge
+        && app.discovery.forge_kind.is_some()
+        && app.discovery.forge_kind != inferred_forge
+    {
+        return true;
+    }
+    if !app.follow_redirects || !app.custom_headers.is_empty() {
+        return true;
+    }
+    let d = &app.discovery;
+    if d.include_prereleases
+        || d.asset_regex.is_some()
+        || d.link_css_selector.is_some()
+        || d.link_regex.is_some()
+        || d.version_css_selector.is_some()
+        || d.version_regex.is_some()
+        || d.version_capture_group != 1
+        || d.version_jsonpath.is_some()
+        || d.download_url_jsonpath.is_some()
+        || d.json_filter.is_some()
+        || d.release_notes_jsonpath.is_some()
+        || d.apt_package_name.is_some()
+        || d.apt_architecture.is_some()
+        || d.sort_by != SortBy::SemverDesc
+    {
+        return true;
+    }
+    let v = &app.verification;
+    if v.checksum_type != ChecksumType::None
+        || v.checksum_jsonpath.is_some()
+        || v.checksum_url_template.is_some()
+        || v.checksum_regex.is_some()
+        || v.gpg_key_url.is_some()
+    {
+        return true;
+    }
+    if let Ok(parsed) = url::Url::parse(&app.source_url)
+        && let Some(host) = parsed.host_str()
+    {
+        let defaults = getve_core::config::default_allowed_domains(
+            app.source_type,
+            app.discovery.forge_kind,
+            host,
+        );
+        if !v.allowed_domains.is_empty() && v.allowed_domains != defaults {
+            return true;
+        }
+    }
+    app.package.installed_package_name.is_some()
+        || app.package.track_only
+        || app.package.download_dir.is_some()
+}
+
 pub fn empty_app_form() -> AppFormData {
     AppFormData {
         is_edit: false,
+        advanced_mode: false,
         id: "".into(),
         name: "".into(),
         source_type_index: source_type_to_index(SourceType::GitForge),
@@ -546,7 +1041,6 @@ pub fn empty_app_form() -> AppFormData {
         custom_headers_text: "".into(),
         forge_kind_index: 0,
         include_prereleases: false,
-        asset_preset_index: asset_preset_to_index(GitForgeAssetPreset::Custom),
         asset_regex: "".into(),
         link_css_selector: "".into(),
         link_regex: "".into(),
@@ -557,6 +1051,8 @@ pub fn empty_app_form() -> AppFormData {
         download_url_jsonpath: "".into(),
         json_filter: "".into(),
         release_notes_jsonpath: "".into(),
+        apt_package_name: "".into(),
+        apt_architecture: "".into(),
         sort_by_index: sort_by_to_index(SortBy::SemverDesc),
         allowed_domains_text: "".into(),
         checksum_type_index: checksum_type_to_index(ChecksumType::None),
@@ -568,12 +1064,28 @@ pub fn empty_app_form() -> AppFormData {
         installed_package_name: "".into(),
         track_only: false,
         download_dir: "".into(),
+        install_path: "".into(),
+        adopted_version: "".into(),
+        show_adopted_version_input: false,
         show_all_discovery_fields: false,
         auto_download: false,
     }
 }
 
+#[cfg(test)]
 pub fn app_config_to_form(app: &AppConfig, is_edit: bool, auto_download: bool) -> AppFormData {
+    let stub = AppState {
+        auto_download,
+        ..AppState::default()
+    };
+    app_config_to_form_with_state(app, is_edit, Some(&stub))
+}
+
+pub fn app_config_to_form_with_state(
+    app: &AppConfig,
+    is_edit: bool,
+    state: Option<&AppState>,
+) -> AppFormData {
     let custom_headers_text = app
         .custom_headers
         .iter()
@@ -582,9 +1094,27 @@ pub fn app_config_to_form(app: &AppConfig, is_edit: bool, auto_download: bool) -
         .join("\n");
 
     let allowed_domains_text = app.verification.allowed_domains.join("\n");
+    let install_path_buf = state.and_then(|s| s.install_path.as_ref());
+    let install_path_str = install_path_buf
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let is_appimage_adoption = app.package.format == PackageFormat::Appimage
+        && install_path_buf.is_some_and(|p| is_appimage_path(p) || p.is_file());
+    let adopted_version = if is_appimage_adoption {
+        state
+            .and_then(|s| s.installed_version.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     AppFormData {
         is_edit,
+        advanced_mode: if is_edit {
+            should_default_advanced_mode(app)
+        } else {
+            false
+        },
         id: app.id.clone().into(),
         name: app.name.clone().into(),
         source_type_index: source_type_to_index(app.source_type),
@@ -593,10 +1123,6 @@ pub fn app_config_to_form(app: &AppConfig, is_edit: bool, auto_download: bool) -
         custom_headers_text: custom_headers_text.into(),
         forge_kind_index: forge_kind_to_index(app.discovery.forge_kind),
         include_prereleases: app.discovery.include_prereleases,
-        asset_preset_index: asset_preset_to_index(GitForgeAssetPreset::detect_for_host(
-            app.discovery.asset_regex.as_deref(),
-            app.package.format,
-        )),
         asset_regex: app.discovery.asset_regex.clone().unwrap_or_default().into(),
         link_css_selector: app
             .discovery
@@ -634,6 +1160,18 @@ pub fn app_config_to_form(app: &AppConfig, is_edit: bool, auto_download: bool) -
         release_notes_jsonpath: app
             .discovery
             .release_notes_jsonpath
+            .clone()
+            .unwrap_or_default()
+            .into(),
+        apt_package_name: app
+            .discovery
+            .apt_package_name
+            .clone()
+            .unwrap_or_default()
+            .into(),
+        apt_architecture: app
+            .discovery
+            .apt_architecture
             .clone()
             .unwrap_or_default()
             .into(),
@@ -679,8 +1217,11 @@ pub fn app_config_to_form(app: &AppConfig, is_edit: bool, auto_download: bool) -
             .map(|p| p.display().to_string())
             .unwrap_or_default()
             .into(),
+        install_path: install_path_str.into(),
+        adopted_version: adopted_version.into(),
+        show_adopted_version_input: is_appimage_adoption,
         show_all_discovery_fields: false,
-        auto_download,
+        auto_download: state.is_some_and(|s| s.auto_download),
     }
 }
 
@@ -697,16 +1238,26 @@ pub fn form_to_app_config(form: &AppFormData) -> Result<AppConfig> {
             .with_context(|| format!("invalid version_capture_group '{group_str}'"))?
     };
 
+    let source_url = form.source_url.trim().to_string();
+    let (source_type, forge_kind) = if form.advanced_mode {
+        (
+            source_type_from_index(form.source_type_index),
+            forge_kind_from_index(form.forge_kind_index),
+        )
+    } else {
+        infer_source_type_from_url(&source_url)
+    };
+
     let mut cfg = AppConfig {
         schema_version: CURRENT_SCHEMA_VERSION,
         id: form.id.trim().to_string(),
         name: form.name.trim().to_string(),
-        source_type: source_type_from_index(form.source_type_index),
-        source_url: form.source_url.trim().to_string(),
+        source_type,
+        source_url,
         custom_headers,
         follow_redirects: form.follow_redirects,
         discovery: DiscoveryConfig {
-            forge_kind: forge_kind_from_index(form.forge_kind_index),
+            forge_kind,
             include_prereleases: form.include_prereleases,
             asset_regex: opt_trimmed(form.asset_regex.as_str()),
             link_css_selector: opt_trimmed(form.link_css_selector.as_str()),
@@ -718,6 +1269,8 @@ pub fn form_to_app_config(form: &AppFormData) -> Result<AppConfig> {
             download_url_jsonpath: opt_trimmed(form.download_url_jsonpath.as_str()),
             json_filter: opt_trimmed(form.json_filter.as_str()),
             release_notes_jsonpath: opt_trimmed(form.release_notes_jsonpath.as_str()),
+            apt_package_name: opt_trimmed(form.apt_package_name.as_str()),
+            apt_architecture: opt_trimmed(form.apt_architecture.as_str()),
             sort_by: sort_by_from_index(form.sort_by_index),
         },
         verification: VerificationConfig {
@@ -895,12 +1448,18 @@ pub fn install_plan_to_modal(plan: &InstallPlan, pkexec_available: bool) -> Inst
         .as_ref()
         .map(|parts| parts.join(" "))
         .unwrap_or_default();
-    let target_paths_text = plan
+    let mut target_lines: Vec<String> = plan
         .target_paths
         .iter()
         .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
+    if let Some(preserved) = &plan.preserved_desktop_entry {
+        target_lines.push(format!(
+            "(preserving existing desktop entry: {})",
+            preserved.display()
+        ));
+    }
+    let target_paths_text = target_lines.join("\n");
 
     InstallModalData {
         visible: true,
@@ -962,6 +1521,7 @@ pub fn catalog_format_filter_from_index(idx: i32) -> Option<PackageFormat> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_catalog_rows(
     entries: &[CatalogRecipeEntry],
     query: &str,
@@ -970,6 +1530,7 @@ pub fn prepare_catalog_rows(
     host: &HostCapabilities,
     tracked_ids: &HashSet<String>,
     selected_ids: &HashSet<String>,
+    home_dir: Option<&Path>,
 ) -> Vec<CatalogRecipeRowData> {
     let filter = CatalogFilter {
         query: query.to_string(),
@@ -995,6 +1556,11 @@ pub fn prepare_catalog_rows(
             continue;
         }
 
+        let detected_local_path = home_dir
+            .and_then(|home| detect_existing_known_appimage(entry, home))
+            .map(|(hint, _)| hint)
+            .unwrap_or_default();
+
         rows.push(CatalogRecipeRowData {
             id: entry.id.clone().into(),
             name: entry.name.clone().into(),
@@ -1008,10 +1574,259 @@ pub fn prepare_catalog_rows(
             is_installable,
             already_tracked: tracked_ids.contains(&entry.id),
             selected: selected_ids.contains(&entry.id),
+            detected_local_path: detected_local_path.into(),
         });
     }
 
     rows
+}
+
+/// Default number of scanned app rows materialized into the Slint `ScrollView`
+/// per page so distros with thousands of installed packages never stall the UI.
+pub const SCAN_PAGE_SIZE: usize = 100;
+
+/// Pre-computed scanned app entry with catalog match metadata and lowercase
+/// search fields resolved once when the background scan completes.
+#[derive(Debug, Clone)]
+pub struct PreparedScannedApp {
+    pub app: ScannedApp,
+    pub format_label: String,
+    pub matched_recipe_name: String,
+    pub has_catalog_match: bool,
+    pub can_select: bool,
+    search_name: String,
+    search_package_name: String,
+    search_origin: String,
+    search_format: String,
+    search_matched_recipe_id: String,
+    search_matched_recipe_name: String,
+}
+
+impl PreparedScannedApp {
+    fn matches_tokens(&self, tokens: &[String]) -> bool {
+        tokens.iter().all(|tok| {
+            self.search_name.contains(tok)
+                || self.search_package_name.contains(tok)
+                || self.search_origin.contains(tok)
+                || self.search_format.contains(tok)
+                || (!self.search_matched_recipe_id.is_empty()
+                    && self.search_matched_recipe_id.contains(tok))
+                || (!self.search_matched_recipe_name.is_empty()
+                    && self.search_matched_recipe_name.contains(tok))
+        })
+    }
+
+    fn to_row(&self, selected_recipe_ids: &HashSet<String>) -> ScannedAppRowData {
+        let (repo_status_key, repo_status_label) = if self.app.has_system_repo {
+            ("up_to_date", "System Repo")
+        } else {
+            ("download_only", "No System Repo")
+        };
+        let matched_id = self.app.matched_recipe_id.as_deref().unwrap_or("");
+        let selected = self.can_select && selected_recipe_ids.contains(matched_id);
+
+        ScannedAppRowData {
+            name: self.app.name.clone().into(),
+            package_name: self.app.package_name.clone().into(),
+            version: self.app.version.clone().into(),
+            format_label: self.format_label.clone().into(),
+            has_system_repo: self.app.has_system_repo,
+            repo_status_key: repo_status_key.into(),
+            repo_status_label: repo_status_label.into(),
+            source_origin: self.app.source_origin.clone().into(),
+            matched_recipe_id: matched_id.into(),
+            matched_recipe_name: self.matched_recipe_name.clone().into(),
+            has_catalog_match: self.has_catalog_match,
+            already_tracked: self.app.already_tracked,
+            can_select: self.can_select,
+            selected,
+        }
+    }
+}
+
+/// Pre-computed scan results cached after a background scan completes so
+/// toggling filters, typing in the search bar, or expanding the page limit
+/// never re-runs catalog matching on the UI thread.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedScanResults {
+    pub entries: Vec<PreparedScannedApp>,
+    pub total_detected: usize,
+    pub catalog_matched_count: usize,
+    pub selectable_recipe_ids: HashSet<String>,
+}
+
+/// Filtered and paginated slice of `PreparedScanResults` ready for the Slint model.
+#[derive(Debug)]
+pub struct ScannedAppPage {
+    pub rows: Vec<ScannedAppRowData>,
+    pub total_matching: usize,
+    pub shown_count: usize,
+    pub has_more: bool,
+    pub total_detected: usize,
+    pub catalog_matched_count: usize,
+    pub selected_count: usize,
+}
+
+/// Formats an unsigned integer with ASCII comma thousands separators (e.g. `8055` -> `"8,055"`).
+pub fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && (bytes.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+pub fn format_scan_header_summary(
+    shown_count: usize,
+    total_matching: usize,
+    total_detected: usize,
+    catalog_matched_count: usize,
+) -> String {
+    let shown = format_count(shown_count);
+    let matching = format_count(total_matching);
+    let detected = format_count(total_detected);
+    let catalog = format_count(catalog_matched_count);
+    if total_matching > shown_count {
+        format!(
+            "{matching} of {detected} detected app(s) match (showing {shown}) · {catalog} catalog match(es)"
+        )
+    } else {
+        format!("{matching} of {detected} detected app(s) shown · {catalog} catalog match(es)")
+    }
+}
+
+pub fn format_scan_pagination_summary(shown_count: usize, total_matching: usize) -> String {
+    format!(
+        "Showing {} of {} matching apps — use search to narrow results",
+        format_count(shown_count),
+        format_count(total_matching),
+    )
+}
+
+/// Pre-computes catalog match metadata and lowercase search fields once when a
+/// background scan finishes.
+pub fn prepare_scan_results(
+    scanned: Vec<ScannedApp>,
+    catalog_entries: &[CatalogRecipeEntry],
+) -> PreparedScanResults {
+    let recipe_names: HashMap<&str, &str> = catalog_entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry.name.as_str()))
+        .collect();
+
+    let total_detected = scanned.len();
+    let mut catalog_matched_count = 0usize;
+    let mut selectable_recipe_ids = HashSet::new();
+    let mut entries = Vec::with_capacity(total_detected);
+
+    for app in scanned {
+        let format_label = app.format.to_string();
+        let matched_id = app.matched_recipe_id.as_deref().unwrap_or("");
+        let has_catalog_match = !matched_id.is_empty();
+        if has_catalog_match {
+            catalog_matched_count += 1;
+        }
+        let matched_recipe_name = if has_catalog_match {
+            recipe_names
+                .get(matched_id)
+                .copied()
+                .unwrap_or("")
+                .to_string()
+        } else {
+            String::new()
+        };
+        let can_select = has_catalog_match && !app.already_tracked;
+        if can_select {
+            selectable_recipe_ids.insert(matched_id.to_string());
+        }
+
+        let search_name = app.name.to_ascii_lowercase();
+        let search_package_name = app.package_name.to_ascii_lowercase();
+        let search_origin = app.source_origin.to_ascii_lowercase();
+        let search_format = format_label.to_ascii_lowercase();
+        let search_matched_recipe_id = matched_id.to_ascii_lowercase();
+        let search_matched_recipe_name = matched_recipe_name.to_ascii_lowercase();
+
+        entries.push(PreparedScannedApp {
+            app,
+            format_label,
+            matched_recipe_name,
+            has_catalog_match,
+            can_select,
+            search_name,
+            search_package_name,
+            search_origin,
+            search_format,
+            search_matched_recipe_id,
+            search_matched_recipe_name,
+        });
+    }
+
+    PreparedScanResults {
+        entries,
+        total_detected,
+        catalog_matched_count,
+        selectable_recipe_ids,
+    }
+}
+
+/// Filters pre-computed scan results in a single pass and caps the materialized
+/// Slint row vector at `visible_limit` while preserving accurate total match and
+/// selection counts.
+pub fn prepare_scanned_app_page(
+    prepared: &PreparedScanResults,
+    query: &str,
+    unlinked_only: bool,
+    catalog_only: bool,
+    selected_recipe_ids: &HashSet<String>,
+    visible_limit: usize,
+) -> ScannedAppPage {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut rows = Vec::with_capacity(visible_limit.min(prepared.entries.len()));
+    let mut total_matching = 0usize;
+
+    for entry in &prepared.entries {
+        if unlinked_only && entry.app.has_system_repo {
+            continue;
+        }
+        if catalog_only && !entry.has_catalog_match {
+            continue;
+        }
+        if !tokens.is_empty() && !entry.matches_tokens(&tokens) {
+            continue;
+        }
+        total_matching += 1;
+        if rows.len() < visible_limit {
+            rows.push(entry.to_row(selected_recipe_ids));
+        }
+    }
+
+    let shown_count = rows.len();
+    let has_more = total_matching > shown_count;
+    let selected_count = selected_recipe_ids
+        .iter()
+        .filter(|id| prepared.selectable_recipe_ids.contains(*id))
+        .count();
+
+    ScannedAppPage {
+        rows,
+        total_matching,
+        shown_count,
+        has_more,
+        total_detected: prepared.total_detected,
+        catalog_matched_count: prepared.catalog_matched_count,
+        selected_count,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1098,6 +1913,12 @@ pub fn settings_to_view_with_desktop(
         desktop_status_is_warning,
         auto_download_mode_index: auto_download_mode_to_index(settings.auto_download_mode),
         auto_install_mode_index: auto_install_mode_to_index(settings.effective_auto_install_mode()),
+        default_appimage_dir: settings
+            .default_appimage_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .into(),
     }
 }
 
@@ -1135,6 +1956,8 @@ mod tests {
                 download_url_jsonpath: Some("$.url".to_string()),
                 json_filter: Some("channel == 'stable'".to_string()),
                 release_notes_jsonpath: Some("$.notes".to_string()),
+                apt_package_name: Some("demo-app".to_string()),
+                apt_architecture: Some("amd64".to_string()),
                 sort_by: SortBy::LexicographicalDesc,
             },
             verification: VerificationConfig {
@@ -1164,6 +1987,7 @@ mod tests {
             SourceType::JsonManifest,
             SourceType::HtmlPage,
             SourceType::DirectUrl,
+            SourceType::AptRepo,
         ] {
             assert_eq!(source_type_from_index(source_type_to_index(st)), st);
         }
@@ -1185,6 +2009,7 @@ mod tests {
             last_error: None,
             last_updated_at: None,
             icon_path: None,
+            icon_candidates: Vec::new(),
             auto_download: true,
             latest_release_notes: None,
             skipped_version: None,
@@ -1213,6 +2038,7 @@ mod tests {
             last_error: None,
             last_updated_at: None,
             icon_path: None,
+            icon_candidates: Vec::new(),
             auto_download: false,
             latest_release_notes: Some("Release highlights".to_string()),
             skipped_version: None,
@@ -1261,6 +2087,7 @@ mod tests {
             last_error: None,
             last_updated_at: None,
             icon_path: None,
+            icon_candidates: Vec::new(),
             auto_download: false,
             latest_release_notes: None,
             skipped_version: None,
@@ -1289,14 +2116,6 @@ mod tests {
             assert_eq!(package_format_from_index(package_format_to_index(fmt)), fmt);
         }
 
-        // Preset indices round-trip
-        for &preset in GitForgeAssetPreset::ALL {
-            assert_eq!(
-                asset_preset_from_index(asset_preset_to_index(preset)),
-                preset
-            );
-        }
-
         // Sort & group indices round-trip
         for &order in DashboardSortOrder::all() {
             assert_eq!(sort_order_from_index(sort_order_to_index(order)), order);
@@ -1321,6 +2140,7 @@ mod tests {
                 last_error: None,
                 last_updated_at: ts,
                 icon_path: None,
+                icon_candidates: Vec::new(),
                 auto_download: false,
                 latest_release_notes: None,
                 skipped_version: None,
@@ -1393,14 +2213,16 @@ mod tests {
         assert_eq!(monogram_for_name("!!!"), "?");
 
         // Icon loading check against repository SVG and PNG assets
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo_root =
+            std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let allowed = vec![repo_root.clone()];
         let svg = repo_root.join("packaging/desktop/getve.svg");
         let png = repo_root.join("packaging/desktop/getve-256.png");
-        let (_, svg_ok) = load_row_icon(Some(&svg));
-        let (_, png_ok) = load_row_icon(Some(&png));
+        let (_, svg_ok) = load_row_icon_in(Some(&svg), &allowed);
+        let (_, png_ok) = load_row_icon_in(Some(&png), &allowed);
         assert!(png_ok, "expected 256x256 PNG icon to load cleanly");
         assert!(svg_ok, "expected SVG icon to load cleanly via resvg");
-        let (_, none_ok) = load_row_icon(None);
+        let (_, none_ok) = load_row_icon_in(None, &allowed);
         assert!(!none_ok);
     }
 
@@ -1432,6 +2254,7 @@ mod tests {
             ]),
             rootless_command: None,
             target_paths: Vec::new(),
+            preserved_desktop_entry: None,
         };
 
         let modal = install_plan_to_modal(&plan, true);
@@ -1498,6 +2321,7 @@ mod tests {
             start_at_login: true,
             auto_download_mode: AutoDownloadMode::FlaggedOnly,
             auto_install_mode: AutoInstallMode::NonAdminOnly,
+            default_appimage_dir: None,
         };
         let view = settings_to_view_with_desktop(
             &settings,
@@ -1589,6 +2413,8 @@ mod tests {
                 category: "Tools".to_string(),
                 tags: tags.iter().map(|t| (*t).to_string()).collect(),
                 homepage: None,
+                installed_package_name: None,
+                known_appimage_paths: Vec::new(),
                 app,
             }
         };
@@ -1606,7 +2432,7 @@ mod tests {
         let tracked: HashSet<String> = ["rpm-tool".to_string()].into_iter().collect();
         let selected: HashSet<String> = ["appimage-tool".to_string()].into_iter().collect();
 
-        let all = prepare_catalog_rows(&entries, "", 0, false, &fedora, &tracked, &selected);
+        let all = prepare_catalog_rows(&entries, "", 0, false, &fedora, &tracked, &selected, None);
         assert_eq!(all.len(), 3);
         assert!(all[0].is_installable);
         assert_eq!(all[0].compatibility_label, "Installable (Root)");
@@ -1623,15 +2449,17 @@ mod tests {
         assert!(all[2].selected);
 
         let installable_only =
-            prepare_catalog_rows(&entries, "", 0, true, &fedora, &tracked, &selected);
+            prepare_catalog_rows(&entries, "", 0, true, &fedora, &tracked, &selected, None);
         assert_eq!(installable_only.len(), 2);
 
-        let by_format = prepare_catalog_rows(&entries, "", 2, false, &fedora, &tracked, &selected);
+        let by_format =
+            prepare_catalog_rows(&entries, "", 2, false, &fedora, &tracked, &selected, None);
         assert_eq!(by_format.len(), 1);
         assert_eq!(by_format[0].id, "deb-tool");
 
-        let by_query =
-            prepare_catalog_rows(&entries, "portable", 0, false, &fedora, &tracked, &selected);
+        let by_query = prepare_catalog_rows(
+            &entries, "portable", 0, false, &fedora, &tracked, &selected, None,
+        );
         assert_eq!(by_query.len(), 1);
         assert_eq!(by_query[0].id, "appimage-tool");
     }
@@ -1685,6 +2513,7 @@ mod tests {
     #[test]
     fn ui_icon_cache_retains_unchanged_and_evicts_removed_or_changed() {
         let tmp = tempfile::TempDir::new().unwrap();
+        let allowed = vec![tmp.path().to_path_buf()];
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let sample_png = std::fs::read(repo_root.join("packaging/desktop/getve-256.png")).unwrap();
 
@@ -1693,7 +2522,7 @@ mod tests {
         std::fs::write(&icon_a, &sample_png).unwrap();
         std::fs::write(&icon_b, &sample_png).unwrap();
 
-        let mut cache = UiIconCache::default();
+        let mut cache = UiIconCache::with_allowed_roots(allowed);
         assert!(cache.get_or_load(Some(&icon_a)).1);
         assert!(cache.get_or_load(Some(&icon_b)).1);
         assert_eq!(cache.len(), 2);
@@ -1710,5 +2539,538 @@ mod tests {
         std::fs::write(&icon_a, b"changed-content").unwrap();
         cache.retain_active_paths(&active);
         assert!(!cache.contains(&icon_a));
+
+        // Negative cache stickiness: missing path must not stay stuck when created later.
+        let delayed = tmp.path().join("delayed.png");
+        assert!(!cache.get_or_load(Some(&delayed)).1);
+        assert!(!cache.contains(&delayed));
+        std::fs::write(&delayed, &sample_png).unwrap();
+        assert!(cache.get_or_load(Some(&delayed)).1);
+        assert!(cache.contains(&delayed));
+    }
+
+    #[test]
+    fn scanned_app_rows_enforce_filters_and_selection_rules() {
+        let mut app = AppConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            id: "proton-mail-rpm".to_string(),
+            name: "Proton Mail Desktop (RPM)".to_string(),
+            source_type: SourceType::DirectUrl,
+            source_url: "https://proton.me/mail.rpm".to_string(),
+            custom_headers: BTreeMap::new(),
+            follow_redirects: true,
+            discovery: DiscoveryConfig::default(),
+            verification: VerificationConfig::default(),
+            package: PackageConfig {
+                format: PackageFormat::Rpm,
+                installed_package_name: Some("proton-mail".to_string()),
+                track_only: false,
+                download_dir: None,
+            },
+        };
+        app.normalize_and_validate().unwrap();
+        let catalog = vec![CatalogRecipeEntry {
+            id: "proton-mail-rpm".to_string(),
+            name: "Proton Mail Desktop (RPM)".to_string(),
+            description: String::new(),
+            category: "Communication".to_string(),
+            tags: Vec::new(),
+            homepage: None,
+            installed_package_name: Some("proton-mail".to_string()),
+            known_appimage_paths: Vec::new(),
+            app,
+        }];
+
+        let scanned = vec![
+            ScannedApp {
+                name: "proton-mail".to_string(),
+                package_name: "proton-mail".to_string(),
+                version: "1.17.0".to_string(),
+                format: PackageFormat::Rpm,
+                has_system_repo: false,
+                source_origin: "@commandline".to_string(),
+                detected_path: None,
+                matched_recipe_id: Some("proton-mail-rpm".to_string()),
+                already_tracked: false,
+            },
+            ScannedApp {
+                name: "tracked-app".to_string(),
+                package_name: "tracked-app".to_string(),
+                version: "1.0.0".to_string(),
+                format: PackageFormat::Appimage,
+                has_system_repo: false,
+                source_origin: "~/Applications/tracked-app.AppImage".to_string(),
+                detected_path: None,
+                matched_recipe_id: Some("tracked-appimage".to_string()),
+                already_tracked: true,
+            },
+            ScannedApp {
+                name: "local-unmatched".to_string(),
+                package_name: "local-unmatched".to_string(),
+                version: "0.2.0".to_string(),
+                format: PackageFormat::Rpm,
+                has_system_repo: false,
+                source_origin: "@commandline".to_string(),
+                detected_path: None,
+                matched_recipe_id: None,
+                already_tracked: false,
+            },
+            ScannedApp {
+                name: "bash".to_string(),
+                package_name: "bash".to_string(),
+                version: "5.2".to_string(),
+                format: PackageFormat::Rpm,
+                has_system_repo: true,
+                source_origin: "fedora".to_string(),
+                detected_path: None,
+                matched_recipe_id: None,
+                already_tracked: false,
+            },
+        ];
+
+        let prepared = prepare_scan_results(scanned, &catalog);
+        let selected: HashSet<String> = ["proton-mail-rpm".to_string()].into_iter().collect();
+
+        // Both filters on (default)
+        let page = prepare_scanned_app_page(&prepared, "", true, true, &selected, SCAN_PAGE_SIZE);
+        assert_eq!(page.total_detected, 4);
+        assert_eq!(page.catalog_matched_count, 2);
+        assert_eq!(page.total_matching, 2);
+        assert_eq!(page.shown_count, 2);
+        assert!(!page.has_more);
+        assert_eq!(page.selected_count, 1);
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].matched_recipe_id, "proton-mail-rpm");
+        assert_eq!(
+            page.rows[0].matched_recipe_name,
+            "Proton Mail Desktop (RPM)"
+        );
+        assert!(page.rows[0].can_select);
+        assert!(page.rows[0].selected);
+        assert_eq!(page.rows[0].repo_status_label, "No System Repo");
+
+        // Already-tracked app cannot be selected for import.
+        assert!(!page.rows[1].can_select);
+        assert!(!page.rows[1].selected);
+        assert!(page.rows[1].already_tracked);
+
+        // Unchecking both filters reveals unmatched and system-repo apps, none selectable.
+        let all_page =
+            prepare_scanned_app_page(&prepared, "", false, false, &selected, SCAN_PAGE_SIZE);
+        assert_eq!(all_page.total_matching, 4);
+        assert_eq!(all_page.rows.len(), 4);
+        assert!(!all_page.rows[2].can_select);
+        assert!(!all_page.rows[2].has_catalog_match);
+        assert!(!all_page.rows[3].can_select);
+        assert_eq!(all_page.rows[3].repo_status_label, "System Repo");
+
+        // Local search narrows by name, origin, or format while preserving selection count.
+        let by_origin = prepare_scanned_app_page(
+            &prepared,
+            "fedora rpm",
+            false,
+            false,
+            &selected,
+            SCAN_PAGE_SIZE,
+        );
+        assert_eq!(by_origin.total_matching, 1);
+        assert_eq!(by_origin.rows[0].name, "bash");
+        assert_eq!(by_origin.selected_count, 1);
+    }
+
+    #[test]
+    fn scanned_app_pagination_caps_ten_thousand_packages_with_accurate_counts() {
+        let mut catalog = Vec::new();
+        for idx in 0..25usize {
+            let id = format!("recipe-{idx:03}");
+            let name = format!("Catalog App {idx:03}");
+            let mut app = AppConfig {
+                schema_version: CURRENT_SCHEMA_VERSION,
+                id: id.clone(),
+                name: name.clone(),
+                source_type: SourceType::DirectUrl,
+                source_url: format!("https://example.org/{id}.rpm"),
+                custom_headers: BTreeMap::new(),
+                follow_redirects: true,
+                discovery: DiscoveryConfig::default(),
+                verification: VerificationConfig::default(),
+                package: PackageConfig {
+                    format: PackageFormat::Rpm,
+                    installed_package_name: Some(format!("pkg-{idx:05}")),
+                    track_only: false,
+                    download_dir: None,
+                },
+            };
+            app.normalize_and_validate().unwrap();
+            catalog.push(CatalogRecipeEntry {
+                id,
+                name,
+                description: String::new(),
+                category: "Utilities".to_string(),
+                tags: Vec::new(),
+                homepage: None,
+                installed_package_name: Some(format!("pkg-{idx:05}")),
+                known_appimage_paths: Vec::new(),
+                app,
+            });
+        }
+
+        let total_packages = 10_000usize;
+        let mut scanned = Vec::with_capacity(total_packages);
+        for i in 0..total_packages {
+            // Place 25 catalog matches spread deep across the 10,000 items (e.g., indices 0, 400, 800, ...)
+            // so selection preservation across pagination boundaries is thoroughly exercised.
+            let matched_idx = (i % 400 == 0).then_some(i / 400).filter(|&m| m < 25);
+            let is_appimage = i % 500 == 17;
+            let has_system_repo = !is_appimage && matched_idx.is_none();
+            let already_tracked = matched_idx.is_some_and(|m| m < 5);
+
+            scanned.push(ScannedApp {
+                name: format!("pkg-{i:05}"),
+                package_name: format!("pkg-{i:05}"),
+                version: format!("1.0.{i}"),
+                format: if is_appimage {
+                    PackageFormat::Appimage
+                } else {
+                    PackageFormat::Rpm
+                },
+                has_system_repo,
+                source_origin: if is_appimage {
+                    format!("~/Applications/pkg-{i:05}.AppImage")
+                } else if has_system_repo {
+                    "fedora".to_string()
+                } else {
+                    "@commandline".to_string()
+                },
+                detected_path: None,
+                matched_recipe_id: matched_idx.map(|m| format!("recipe-{m:03}")),
+                already_tracked,
+            });
+        }
+
+        let prepared = prepare_scan_results(scanned, &catalog);
+        assert_eq!(prepared.total_detected, total_packages);
+        assert_eq!(prepared.catalog_matched_count, 25);
+        assert_eq!(prepared.selectable_recipe_ids.len(), 20);
+
+        // Select a matched recipe that lives far past the first page (index 400 * 10 = 4000).
+        let selected: HashSet<String> = ["recipe-010".to_string()].into_iter().collect();
+
+        // Uncheck both filters -> all 10,000 match, but rendered UI slice is capped at SCAN_PAGE_SIZE (100).
+        let start = std::time::Instant::now();
+        let first_page =
+            prepare_scanned_app_page(&prepared, "", false, false, &selected, SCAN_PAGE_SIZE);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "filtering and mapping 10,000 synthetic packages took unexpectedly long: {elapsed:?}"
+        );
+        assert_eq!(first_page.rows.len(), SCAN_PAGE_SIZE);
+        assert_eq!(first_page.shown_count, SCAN_PAGE_SIZE);
+        assert_eq!(first_page.total_matching, total_packages);
+        assert_eq!(first_page.total_detected, total_packages);
+        assert_eq!(first_page.catalog_matched_count, 25);
+        assert_eq!(first_page.selected_count, 1);
+        assert!(first_page.has_more);
+        assert_eq!(
+            format_scan_pagination_summary(first_page.shown_count, first_page.total_matching),
+            "Showing 100 of 10,000 matching apps — use search to narrow results"
+        );
+        assert_eq!(
+            format_scan_header_summary(
+                first_page.shown_count,
+                first_page.total_matching,
+                first_page.total_detected,
+                first_page.catalog_matched_count,
+            ),
+            "10,000 of 10,000 detected app(s) match (showing 100) · 25 catalog match(es)"
+        );
+
+        // "Show 100 More" expands the rendered slice to 200 while keeping totals & selection accurate.
+        let second_page =
+            prepare_scanned_app_page(&prepared, "", false, false, &selected, SCAN_PAGE_SIZE * 2);
+        assert_eq!(second_page.rows.len(), SCAN_PAGE_SIZE * 2);
+        assert_eq!(second_page.total_matching, total_packages);
+        assert_eq!(second_page.selected_count, 1);
+        assert!(second_page.has_more);
+
+        // Searching by format narrows cleanly below the page limit.
+        let appimage_page = prepare_scanned_app_page(
+            &prepared,
+            "appimage",
+            false,
+            false,
+            &selected,
+            SCAN_PAGE_SIZE,
+        );
+        assert_eq!(appimage_page.total_matching, 20);
+        assert_eq!(appimage_page.rows.len(), 20);
+        assert!(!appimage_page.has_more);
+        assert_eq!(appimage_page.selected_count, 1);
+
+        // Searching for the deep selected recipe preserves its checked state and resolved catalog name.
+        let selected_page = prepare_scanned_app_page(
+            &prepared,
+            "pkg-04000 @commandline",
+            false,
+            false,
+            &selected,
+            SCAN_PAGE_SIZE,
+        );
+        assert_eq!(selected_page.total_matching, 1);
+        assert_eq!(selected_page.rows.len(), 1);
+        assert!(!selected_page.has_more);
+        assert_eq!(selected_page.rows[0].matched_recipe_id, "recipe-010");
+        assert_eq!(selected_page.rows[0].matched_recipe_name, "Catalog App 010");
+        assert!(selected_page.rows[0].selected);
+        assert_eq!(selected_page.selected_count, 1);
+    }
+
+    #[test]
+    fn sort_by_human_labels_preserve_exact_json_enum_values() {
+        let cases = [
+            (
+                SortBy::SemverDesc,
+                0,
+                "Newest Version (Recommended)",
+                "\"semver_desc\"",
+            ),
+            (
+                SortBy::PageOrder,
+                1,
+                "Order Listed on Page",
+                "\"page_order\"",
+            ),
+            (
+                SortBy::LexicographicalDesc,
+                2,
+                "Alphabetical (Z → A)",
+                "\"lexicographical_desc\"",
+            ),
+        ];
+
+        for (variant, expected_idx, expected_label, expected_json) in cases {
+            assert_eq!(sort_by_to_index(variant), expected_idx);
+            assert_eq!(sort_by_from_index(expected_idx), variant);
+            assert_eq!(sort_by_label(variant), expected_label);
+            assert_eq!(sort_by_from_label(expected_label), Some(variant));
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<SortBy>(expected_json).unwrap(),
+                variant
+            );
+        }
+        assert_eq!(sort_by_from_label("Unknown"), None);
+    }
+
+    #[test]
+    fn simple_and_advanced_form_defaults_and_url_auto_detection() {
+        // Add New defaults to Simple mode.
+        let mut form = empty_app_form();
+        assert!(!form.advanced_mode);
+        assert!(!form.is_edit);
+
+        // Simple mode auto-detects GitForge + Github from Source URL and leaves asset_regex None.
+        form.name = "Joplin".into();
+        form.source_url = "https://github.com/laurent22/joplin".into();
+        form.package_format_index = package_format_to_index(PackageFormat::Appimage);
+        let cfg = form_to_app_config(&form).unwrap();
+        assert_eq!(cfg.source_type, SourceType::GitForge);
+        assert_eq!(cfg.discovery.forge_kind, Some(ForgeKind::Github));
+        assert_eq!(cfg.discovery.asset_regex, None);
+        assert_eq!(cfg.package.format, PackageFormat::Appimage);
+
+        // Editing a simple GitHub app without custom regex/headers/verification stays in Simple mode.
+        let edit_simple = app_config_to_form_with_state(&cfg, true, None);
+        assert!(!edit_simple.advanced_mode);
+
+        // Editing an entry with custom asset_regex opens in Advanced mode.
+        let mut custom_cfg = cfg.clone();
+        custom_cfg.discovery.asset_regex = Some(r"^Joplin-.*\.AppImage$".to_string());
+        let edit_advanced = app_config_to_form_with_state(&custom_cfg, true, None);
+        assert!(edit_advanced.advanced_mode);
+
+        // Editing an adopted AppImage populates local install_path and adopted_version.
+        let state = AppState {
+            install_path: Some(PathBuf::from("/home/test/.joplin/Joplin.AppImage")),
+            installed_version: Some("3.7.27".to_string()),
+            ..AppState::default()
+        };
+        let edit_adopted = app_config_to_form_with_state(&cfg, true, Some(&state));
+        assert_eq!(
+            edit_adopted.install_path,
+            "/home/test/.joplin/Joplin.AppImage"
+        );
+        assert_eq!(edit_adopted.adopted_version, "3.7.27");
+        assert!(edit_adopted.show_adopted_version_input);
+    }
+
+    #[test]
+    fn loads_misnamed_svg_saved_as_png_and_falls_back_across_candidates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let allowed = vec![tmp.path().to_path_buf()];
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let svg_bytes = std::fs::read(repo_root.join("packaging/desktop/getve.svg")).unwrap();
+        let png_bytes = std::fs::read(repo_root.join("packaging/desktop/getve-256.png")).unwrap();
+
+        // 1. SVG saved with a .png extension (e.g. /usr/share/pixmaps/proton-mail.png) loads cleanly.
+        let misnamed_svg = tmp.path().join("proton-mail.png");
+        std::fs::write(&misnamed_svg, &svg_bytes).unwrap();
+        let (_, misnamed_svg_ok) = load_row_icon_in(Some(&misnamed_svg), &allowed);
+        assert!(
+            misnamed_svg_ok,
+            "expected SVG saved with .png extension to load cleanly via magic-byte sniffing"
+        );
+
+        // 2. UTF-8 BOM + <?xml header SVG saved with .png extension also loads cleanly.
+        let mut bom_xml_svg = vec![0xEF, 0xBB, 0xBF];
+        bom_xml_svg.extend_from_slice(b"  <?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        bom_xml_svg.extend_from_slice(&svg_bytes);
+        let misnamed_xml_svg = tmp.path().join("proton-pass.png");
+        std::fs::write(&misnamed_xml_svg, &bom_xml_svg).unwrap();
+        let (_, xml_svg_ok) = load_row_icon_in(Some(&misnamed_xml_svg), &allowed);
+        assert!(
+            xml_svg_ok,
+            "expected BOM+XML SVG with .png extension to load"
+        );
+
+        // 3. PNG saved with a mismatched .svg extension decodes via raster magic bytes.
+        let misnamed_png = tmp.path().join("raster-as-svg.svg");
+        std::fs::write(&misnamed_png, &png_bytes).unwrap();
+        let (_, misnamed_png_ok) = load_row_icon_in(Some(&misnamed_png), &allowed);
+        assert!(
+            misnamed_png_ok,
+            "expected PNG saved with .svg extension to decode via magic bytes"
+        );
+
+        // 4. Corrupt and oversized (> 2 MiB raster / > 512 KiB SVG) files fail cleanly.
+        let corrupt = tmp.path().join("broken.png");
+        std::fs::write(&corrupt, b"not an image at all").unwrap();
+        assert!(!load_row_icon_in(Some(&corrupt), &allowed).1);
+
+        let oversized = tmp.path().join("huge.png");
+        std::fs::write(&oversized, vec![b'x'; (MAX_ICON_FILE_BYTES as usize) + 16]).unwrap();
+        assert!(!load_row_icon_in(Some(&oversized), &allowed).1);
+
+        let oversized_svg = tmp.path().join("huge.svg");
+        let mut big_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\">".to_vec();
+        big_svg.resize((MAX_SVG_ICON_BYTES as usize) + 32, b' ');
+        big_svg.extend_from_slice(b"</svg>");
+        std::fs::write(&oversized_svg, &big_svg).unwrap();
+        assert!(!load_row_icon_in(Some(&oversized_svg), &allowed).1);
+
+        // Oversized SVG disguised with .png extension is also rejected at 512 KiB.
+        let oversized_misnamed_svg = tmp.path().join("huge-svg.png");
+        std::fs::write(&oversized_misnamed_svg, &big_svg).unwrap();
+        assert!(!load_row_icon_in(Some(&oversized_misnamed_svg), &allowed).1);
+
+        // 5. Candidate list continues past broken first candidate to valid remaining XDG candidate.
+        let candidates = vec![corrupt.clone(), misnamed_svg.clone()];
+        assert!(load_row_icon_candidates_in(&candidates, &allowed).1);
+
+        let mut cache = UiIconCache::with_allowed_roots(allowed);
+        assert!(cache.get_or_load_candidates(&candidates, None).1);
+        assert!(cache.contains(&corrupt));
+        assert!(cache.contains(&misnamed_svg));
+    }
+
+    #[test]
+    fn icon_loader_enforces_containment_nofollow_downscaling_dimension_limit_and_cache_cap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let allowed = vec![tmp.path().to_path_buf()];
+
+        // 1. Raster > 128x128 (256x128) is downscaled preserving aspect ratio to 128x64.
+        let wide_img = image::RgbaImage::from_pixel(256, 128, image::Rgba([16, 185, 129, 255]));
+        let wide_path = tmp.path().join("wide.png");
+        wide_img.save(&wide_path).unwrap();
+        let preloaded = preload_icon_in(&wide_path, &allowed).expect("wide icon preloaded");
+        match preloaded {
+            PreloadedIconData::Rgba { width, height, .. } => {
+                assert_eq!((width, height), (128, 64));
+            }
+            _ => panic!("expected raster PreloadedIconData"),
+        }
+
+        // 2. Raster exceeding 2048x2048 is rejected.
+        let too_wide_img = image::RgbaImage::from_pixel(2049, 4, image::Rgba([255, 0, 0, 255]));
+        let too_wide_path = tmp.path().join("too-wide.png");
+        too_wide_img.save(&too_wide_path).unwrap();
+        assert!(preload_icon_in(&too_wide_path, &allowed).is_none());
+
+        // 3. Path outside allowed roots is rejected.
+        let outside_path = outside.path().join("outside.png");
+        wide_img.save(&outside_path).unwrap();
+        assert!(preload_icon_in(&outside_path, &allowed).is_none());
+
+        // 4. Symlink is rejected by O_NOFOLLOW + symlink_metadata check.
+        #[cfg(unix)]
+        {
+            let sym_path = tmp.path().join("sym.png");
+            std::os::unix::fs::symlink(&wide_path, &sym_path).unwrap();
+            assert!(preload_icon_in(&sym_path, &allowed).is_none());
+        }
+
+        // 5. UiIconCache caps entries at MAX_UI_ICON_CACHE_ENTRIES (256).
+        let tiny_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([16, 185, 129, 255]));
+        let mut tiny_png = Vec::new();
+        tiny_img
+            .write_to(
+                &mut std::io::Cursor::new(&mut tiny_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut cache = UiIconCache::with_allowed_roots(allowed);
+        for i in 0..(MAX_UI_ICON_CACHE_ENTRIES + 12) {
+            let p = tmp.path().join(format!("icon-{i:03}.png"));
+            std::fs::write(&p, &tiny_png).unwrap();
+            assert!(cache.get_or_load(Some(&p)).1);
+            assert!(cache.len() <= MAX_UI_ICON_CACHE_ENTRIES);
+        }
+        assert_eq!(cache.len(), MAX_UI_ICON_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn maps_installed_version_unknown_badge_and_installed_group() {
+        let linked = AppSummary {
+            id: "joplin".to_string(),
+            name: "Joplin".to_string(),
+            format: PackageFormat::Appimage,
+            source_type: SourceType::GitForge,
+            capability: InstallCapability::InstallableRootless,
+            installed_version: None,
+            latest_version: Some("3.7.27".to_string()),
+            status: AppStatus::InstalledVersionUnknown,
+            last_error: None,
+            last_updated_at: None,
+            icon_path: None,
+            icon_candidates: Vec::new(),
+            auto_download: false,
+            latest_release_notes: None,
+            skipped_version: None,
+            hold_updates: false,
+            has_restore_point: false,
+            latest_restore_version: None,
+        };
+        let row = summary_to_row(&linked);
+        assert_eq!(row.status_key, "installed_version_unknown");
+        assert_eq!(row.status_label, "Installed (Version Unknown)");
+        assert!(row.can_install);
+        assert!(!row.has_update);
+
+        let grouped = prepare_dashboard_rows(
+            &[CachedAppEntry {
+                summary: linked,
+                icon: slint::Image::default(),
+                has_icon: false,
+            }],
+            "",
+            0,
+            DashboardSortOrder::Alphabetical,
+            DashboardGroupBy::Installed,
+        );
+        assert_eq!(grouped.len(), 1);
+        assert!(grouped[0].show_group_header);
+        assert_eq!(grouped[0].group_header, "Installed (1)");
     }
 }

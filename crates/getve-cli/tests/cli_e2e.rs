@@ -1,27 +1,161 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
+use rustls::ServerConfig;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 
-async fn spawn_mock_server(
-    payload: Vec<u8>,
-    checksum: String,
-) -> (u16, tokio::task::JoinHandle<()>) {
+struct TlsMockServer {
+    port: u16,
+    ca_cert_path: PathBuf,
+    _cert_dir: TempDir,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TlsMockServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+fn generate_loopback_tls_materials(
+    dir: &Path,
+) -> (
+    PathBuf,
+    Vec<CertificateDer<'static>>,
+    PrivateKeyDer<'static>,
+) {
+    let ca_key = dir.join("ca.key");
+    let ca_cert = dir.join("ca.pem");
+    let srv_key = dir.join("server.key");
+    let srv_csr = dir.join("server.csr");
+    let srv_cert = dir.join("server.pem");
+    let srv_ext = dir.join("server.ext");
+
+    let run_openssl = |args: &[&str]| {
+        let out = Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("failed to invoke openssl to generate ephemeral loopback test certificate");
+        assert!(
+            out.status.success(),
+            "openssl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // 1. Ephemeral self-signed test root CA.
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_cert.to_str().unwrap(),
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        "/CN=GetVe Test Root CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+
+    // 2. Ephemeral loopback server key & CSR.
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-keyout",
+        srv_key.to_str().unwrap(),
+        "-out",
+        srv_csr.to_str().unwrap(),
+        "-nodes",
+        "-subj",
+        "/CN=127.0.0.1",
+    ]);
+
+    fs::write(
+        &srv_ext,
+        "basicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature\n\
+         extendedKeyUsage=serverAuth\n\
+         subjectAltName=IP:127.0.0.1,DNS:localhost\n",
+    )
+    .unwrap();
+
+    // 3. Sign loopback server cert with the ephemeral test CA.
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        srv_csr.to_str().unwrap(),
+        "-CA",
+        ca_cert.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        srv_cert.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        srv_ext.to_str().unwrap(),
+    ]);
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&srv_cert)
+        .expect("open server cert PEM")
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("parse server cert PEM");
+    let key = PrivateKeyDer::from_pem_file(&srv_key).expect("parse server key PEM");
+    (ca_cert, certs, key)
+}
+
+async fn spawn_https_mock_server(payload: Vec<u8>, checksum: String) -> TlsMockServer {
+    let cert_dir = TempDir::new().unwrap();
+    let (ca_cert_path, certs, key) = generate_loopback_tls_materials(cert_dir.path());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("valid loopback TLS cert/key");
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let Ok((tcp, _)) = listener.accept().await else {
                 break;
             };
+            let acceptor = acceptor.clone();
             let payload = payload.clone();
             let checksum = checksum.clone();
             tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
                 let mut buf = vec![0u8; 8192];
-                let Ok(n) = socket.read(&mut buf).await else {
+                let Ok(n) = stream.read(&mut buf).await else {
                     return;
                 };
                 if n == 0 {
@@ -50,6 +184,47 @@ async fn spawn_mock_server(
                         "text/plain",
                         format!("{checksum}  demo-1.4.0.AppImage\n").into_bytes(),
                     ),
+                    "/apt/dists/stable/main/binary-amd64/Packages" => (
+                        200,
+                        "text/plain",
+                        format!(
+                            "Package: sample-apt\n\
+                             Version: 1.4.0-1\n\
+                             Architecture: amd64\n\
+                             Filename: pool/main/s/sample-apt/sample-apt_1.4.0-1_amd64.deb\n\
+                             SHA256: {checksum}\n\n"
+                        )
+                        .into_bytes(),
+                    ),
+                    "/apt/pool/main/s/sample-apt/sample-apt_1.4.0-1_amd64.deb" => {
+                        (200, "application/vnd.debian.binary-package", payload)
+                    }
+                    "/catalog/index.json" => (
+                        200,
+                        "application/json",
+                        br#"{
+                          "schema_version": 1,
+                          "generated_at": "2026-12-31T12:00:00Z",
+                          "recipes": [
+                            {
+                              "id": "demo-notes-appimage",
+                              "name": "Demo Notes (AppImage)",
+                              "description": "Local note app",
+                              "category": "Productivity",
+                              "tags": ["notes"],
+                              "app": {
+                                "schema_version": 1,
+                                "id": "demo-notes-appimage",
+                                "name": "Demo Notes (AppImage)",
+                                "source_type": "direct_url",
+                                "source_url": "https://example.org/Demo-Notes.AppImage",
+                                "package": { "format": "appimage" }
+                              }
+                            }
+                          ]
+                        }"#
+                        .to_vec(),
+                    ),
                     _ => (404, "text/plain", b"not found".to_vec()),
                 };
 
@@ -57,13 +232,19 @@ async fn spawn_mock_server(
                     "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = socket.write_all(header.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-                let _ = socket.shutdown().await;
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
             });
         }
     });
-    (port, handle)
+
+    TlsMockServer {
+        port,
+        ca_cert_path,
+        _cert_dir: cert_dir,
+        handle,
+    }
 }
 
 fn getve_cmd(root: &TempDir) -> Command {
@@ -75,12 +256,26 @@ fn getve_cmd(root: &TempDir) -> Command {
     cmd
 }
 
-#[ignore = "requires TLS mock server; production enforces HTTPS-only (F4)"]
+fn getve_cmd_with_tls(root: &TempDir, server: &TlsMockServer) -> Command {
+    let mut cmd = getve_cmd(root);
+    cmd.env("GETVE_TEST_CA_CERT", &server.ca_cert_path)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy");
+    cmd
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn end_to_end_import_test_check_download_install_export() {
     let payload = b"#!/bin/sh\necho getve-e2e-appimage\n".to_vec();
     let checksum = hex::encode(Sha256::digest(&payload));
-    let (port, handle) = spawn_mock_server(payload, checksum).await;
+    let server = spawn_https_mock_server(payload, checksum).await;
+    let port = server.port;
 
     let tmp = TempDir::new().unwrap();
     let cfg_path = tmp.path().join("demo.json");
@@ -89,7 +284,7 @@ async fn end_to_end_import_test_check_download_install_export() {
           "schema_version": 1,
           "name": "Demo AppImage",
           "source_type": "html_page",
-          "source_url": "http://127.0.0.1:{port}/downloads",
+          "source_url": "https://127.0.0.1:{port}/downloads",
           "discovery": {{
             "link_css_selector": "a[href$='.AppImage']",
             "link_regex": "demo-([0-9.]+)\\.AppImage$",
@@ -110,7 +305,7 @@ async fn end_to_end_import_test_check_download_install_export() {
     fs::write(&cfg_path, cfg).unwrap();
 
     // 1. Import
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args(["import", cfg_path.to_str().unwrap()])
         .output()
         .unwrap();
@@ -121,7 +316,7 @@ async fn end_to_end_import_test_check_download_install_export() {
     );
 
     // 2. Test extraction
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args(["test", "demo-appimage", "--json"])
         .output()
         .unwrap();
@@ -135,7 +330,10 @@ async fn end_to_end_import_test_check_download_install_export() {
     assert!(test_json["expected_checksum_digest"].is_string());
 
     // 3. Check
-    let out = getve_cmd(&tmp).args(["check", "--json"]).output().unwrap();
+    let out = getve_cmd_with_tls(&tmp, &server)
+        .args(["check", "--json"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let check_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(check_json[0]["latest_version"], "1.4.0");
@@ -143,7 +341,7 @@ async fn end_to_end_import_test_check_download_install_export() {
 
     // 4. Download & verify
     let dl_dir = tmp.path().join("custom-dl");
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args([
             "download",
             "demo-appimage",
@@ -161,7 +359,7 @@ async fn end_to_end_import_test_check_download_install_export() {
     assert!(dl_dir.join("demo-1.4.0.AppImage").exists());
 
     // 5. Rootless install
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args(["install", "demo-appimage"])
         .output()
         .unwrap();
@@ -182,22 +380,23 @@ async fn end_to_end_import_test_check_download_install_export() {
     );
 
     // 6. List now reports Up to Date
-    let out = getve_cmd(&tmp).args(["list", "--json"]).output().unwrap();
+    let out = getve_cmd_with_tls(&tmp, &server)
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let list_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(list_json[0]["installed_version"], "1.4.0");
     assert_eq!(list_json[0]["status"], "up_to_date");
 
     // 7. Export round-trip
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args(["export", "demo-appimage"])
         .output()
         .unwrap();
     assert!(out.status.success());
     let exported: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(exported["id"], "demo-appimage");
-
-    handle.abort();
 }
 
 #[test]
@@ -234,15 +433,15 @@ fn refuses_install_for_track_only_app() {
     assert!(stderr.contains("getve download tracked-deb"));
 }
 
-#[ignore = "requires TLS mock server; production enforces HTTPS-only (F4)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn download_fails_and_cleans_up_on_checksum_mismatch_and_edit_works() {
     let payload = b"actual-package-bytes".to_vec();
     let bad_checksum = "0".repeat(64);
-    let (port, handle) = spawn_mock_server(payload, bad_checksum).await;
+    let server = spawn_https_mock_server(payload, bad_checksum).await;
+    let port = server.port;
 
     let tmp = TempDir::new().unwrap();
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args([
             "add",
             "--name",
@@ -250,7 +449,7 @@ async fn download_fails_and_cleans_up_on_checksum_mismatch_and_edit_works() {
             "--source-type",
             "html-page",
             "--url",
-            &format!("http://127.0.0.1:{port}/downloads"),
+            &format!("https://127.0.0.1:{port}/downloads"),
             "--format",
             "appimage",
             "--link-css",
@@ -271,7 +470,7 @@ async fn download_fails_and_cleans_up_on_checksum_mismatch_and_edit_works() {
     );
 
     // Edit display name via flags
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args(["edit", "bad-hash-app", "--name", "Edited Bad Hash App"])
         .output()
         .unwrap();
@@ -279,7 +478,7 @@ async fn download_fails_and_cleans_up_on_checksum_mismatch_and_edit_works() {
 
     // Download must fail due to checksum mismatch and leave no file in target dir
     let dl_dir = tmp.path().join("dl-fail");
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args([
             "download",
             "bad-hash-app",
@@ -295,23 +494,21 @@ async fn download_fails_and_cleans_up_on_checksum_mismatch_and_edit_works() {
         "expected checksum mismatch error, got: {stderr}"
     );
     assert!(!dl_dir.join("demo-1.4.0.AppImage").exists());
-
-    handle.abort();
 }
 
-#[ignore = "requires TLS mock server; production enforces HTTPS-only (F4)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn check_notify_warns_gracefully_without_dbus_and_does_not_mark_notified() {
     let payload = b"#!/bin/sh\necho ok\n".to_vec();
     let checksum = hex::encode(Sha256::digest(&payload));
-    let (port, handle) = spawn_mock_server(payload, checksum).await;
+    let server = spawn_https_mock_server(payload, checksum).await;
+    let port = server.port;
 
     let tmp = TempDir::new().unwrap();
     let runtime_dir = tmp.path().join("empty-runtime");
     fs::create_dir_all(&runtime_dir).unwrap();
 
     // Add an app and seed an older installed_version so check triggers UpdateAvailable.
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .args([
             "add",
             "--name",
@@ -319,7 +516,7 @@ async fn check_notify_warns_gracefully_without_dbus_and_does_not_mark_notified()
             "--source-type",
             "html-page",
             "--url",
-            &format!("http://127.0.0.1:{port}/downloads"),
+            &format!("https://127.0.0.1:{port}/downloads"),
             "--format",
             "appimage",
             "--link-css",
@@ -339,7 +536,7 @@ async fn check_notify_warns_gracefully_without_dbus_and_does_not_mark_notified()
     )
     .unwrap();
 
-    let out = getve_cmd(&tmp)
+    let out = getve_cmd_with_tls(&tmp, &server)
         .env("DBUS_SESSION_BUS_ADDRESS", "")
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .args(["check", "--notify", "--json"])
@@ -363,8 +560,74 @@ async fn check_notify_warns_gracefully_without_dbus_and_does_not_mark_notified()
     let saved_state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     assert!(saved_state["apps"]["notify-app"]["last_notified_version"].is_null());
+}
 
-    handle.abort();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apt_repo_end_to_end_test_and_verified_download_over_https() {
+    let payload = b"fake-deb-binary-content".to_vec();
+    let checksum = hex::encode(Sha256::digest(&payload));
+    let server = spawn_https_mock_server(payload, checksum.clone()).await;
+    let port = server.port;
+
+    let tmp = TempDir::new().unwrap();
+    let out = getve_cmd_with_tls(&tmp, &server)
+        .args([
+            "add",
+            "--name",
+            "Sample APT App",
+            "--source-type",
+            "apt-repo",
+            "--url",
+            &format!("https://127.0.0.1:{port}/apt/dists/stable/main/binary-amd64/Packages"),
+            "--format",
+            "deb",
+            "--apt-package-name",
+            "sample-apt",
+            "--apt-architecture",
+            "amd64",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "add apt-repo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = getve_cmd_with_tls(&tmp, &server)
+        .args(["test", "sample-apt-app", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "test apt-repo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let test_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(test_json["discovery"]["selected"]["version"], "1.4.0-1");
+    assert_eq!(test_json["expected_checksum_digest"], checksum);
+
+    let dl_dir = tmp.path().join("apt-dl");
+    let out = getve_cmd_with_tls(&tmp, &server)
+        .args([
+            "download",
+            "sample-apt-app",
+            "--output",
+            dl_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "download apt-repo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dl_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dl_json["verification"]["status"], "verified");
+    assert_eq!(dl_json["verification"]["algorithm"], "sha256");
+    assert_eq!(dl_json["verification"]["digest"], checksum);
+    assert!(dl_dir.join("sample-apt_1.4.0-1_amd64.deb").exists());
 }
 
 #[test]
@@ -715,4 +978,62 @@ fn cli_full_backup_export_import_and_rollback_refusal() {
         "unexpected rollback stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_scan_detects_local_appimage_and_matches_catalog() {
+    let payload = b"fake-appimage-bytes".to_vec();
+    let checksum = format!("{:x}", Sha256::digest(&payload));
+    let server = spawn_https_mock_server(payload, checksum).await;
+
+    let tmp = TempDir::new().unwrap();
+    let settings_path = tmp.path().join("config/getve/settings.json");
+    fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    fs::write(
+        &settings_path,
+        format!(
+            r#"{{"schema_version":1,"recipe_catalog_url":"https://127.0.0.1:{}/catalog/index.json"}}"#,
+            server.port
+        ),
+    )
+    .unwrap();
+
+    // Place a user-space AppImage in the isolated HOME/Applications directory.
+    let apps_dir = tmp.path().join("home/Applications");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::write(
+        apps_dir.join("Demo-Notes-2.1.0-x86_64.AppImage"),
+        b"fake-appimage",
+    )
+    .unwrap();
+
+    let out = getve_cmd_with_tls(&tmp, &server)
+        .args(["scan", "--unlinked-only", "--catalog-only", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "getve scan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let scanned: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let items = scanned.as_array().expect("JSON array");
+    let matched = items
+        .iter()
+        .find(|item| item["matched_recipe_id"] == "demo-notes-appimage")
+        .expect("expected Demo-Notes AppImage to match demo-notes-appimage");
+    assert_eq!(matched["format"], "appimage");
+    assert_eq!(matched["has_system_repo"], false);
+    assert_eq!(matched["already_tracked"], false);
+    assert_eq!(matched["version"], "2.1.0");
+
+    // Table output mode also runs cleanly.
+    let table_out = getve_cmd_with_tls(&tmp, &server)
+        .args(["scan", "--unlinked-only", "--catalog-only"])
+        .output()
+        .unwrap();
+    assert!(table_out.status.success());
+    let stdout = String::from_utf8_lossy(&table_out.stdout);
+    assert!(stdout.contains("demo-notes-appimage"), "stdout: {stdout}");
+    assert!(stdout.contains("CATALOG RECIPE"), "stdout: {stdout}");
 }

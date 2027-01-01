@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -50,6 +50,8 @@ pub struct BackupSettings {
     pub auto_download_mode: AutoDownloadMode,
     #[serde(default)]
     pub auto_install_mode: AutoInstallMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_appimage_dir: Option<PathBuf>,
 }
 
 impl From<UserSettings> for BackupSettings {
@@ -65,6 +67,7 @@ impl From<UserSettings> for BackupSettings {
             start_at_login: s.start_at_login,
             auto_download_mode: s.auto_download_mode,
             auto_install_mode: s.auto_install_mode,
+            default_appimage_dir: s.default_appimage_dir,
         }
     }
 }
@@ -82,6 +85,7 @@ impl From<BackupSettings> for UserSettings {
             start_at_login: s.start_at_login,
             auto_download_mode: s.auto_download_mode,
             auto_install_mode: s.auto_install_mode,
+            default_appimage_dir: s.default_appimage_dir,
         }
     }
 }
@@ -181,8 +185,9 @@ pub fn export_full_backup_json(storage: &Storage) -> Result<String> {
 /// 1. Strictly validates schema version, settings (`BackupSettings` with `deny_unknown_fields`
 ///    and HTTPS catalog URL), all app configs, and HTTPS URLs.
 /// 2. Unconditionally strips `package.download_dir` from every imported app (same as catalog import).
-/// 3. Resets `auto_download_mode = None`, `auto_install_mode = None`, and `start_at_login = false`
-///    and never enables the systemd timer automatically during import.
+/// 3. Resets `auto_download_mode = None`, `auto_install_mode = None`, `start_at_login = false`,
+///    and `recipe_catalog_url = DEFAULT_RECIPE_CATALOG_URL`, and never enables the systemd timer
+///    automatically during import.
 /// 4. Atomically persists settings, app configs, and local preferences (`auto_download`,
 ///    `skipped_version`, `hold_updates`) without ever invoking root installs.
 pub fn import_full_backup(
@@ -200,11 +205,19 @@ pub fn import_full_backup(
     }
 
     let mut settings: UserSettings = backup.settings.into();
+    let mut notes = Vec::new();
+
+    // Unconditionally strip/reset machine-local default_appimage_dir on cross-machine backup import.
+    if let Some(dir) = settings.default_appimage_dir.take() {
+        notes.push(format!(
+            "Reset default_appimage_dir '{}' to default (~/Applications) for cross-machine safety.",
+            dir.display()
+        ));
+    }
     settings.validate()?;
 
     let mut seen_ids = HashSet::with_capacity(backup.apps.len());
     let mut sanitized_download_dirs = Vec::new();
-    let mut notes = Vec::new();
 
     for app in &mut backup.apps {
         app.normalize_and_validate()?;
@@ -240,23 +253,34 @@ pub fn import_full_backup(
         }
     }
 
-    // F5: reset automation and autostart to Off for safety on import.
+    // F5 & F14: reset automation, autostart, and recipe_catalog_url to safe defaults on import.
     let had_automation_or_autostart = settings.auto_download_mode != AutoDownloadMode::None
         || settings.auto_install_mode != AutoInstallMode::None
         || settings.start_at_login
         || settings.check_interval != CheckInterval::Manual;
+    let custom_catalog_url = (settings.recipe_catalog_url != DEFAULT_RECIPE_CATALOG_URL)
+        .then(|| settings.recipe_catalog_url.clone());
+
     settings.auto_download_mode = AutoDownloadMode::None;
     settings.auto_install_mode = AutoInstallMode::None;
     settings.start_at_login = false;
+    settings.recipe_catalog_url = DEFAULT_RECIPE_CATALOG_URL.to_string();
+
+    if let Some(prev_url) = custom_catalog_url {
+        notes.push(format!(
+            "Reset recipe_catalog_url '{}' to default ({DEFAULT_RECIPE_CATALOG_URL}) for safety.",
+            prev_url
+        ));
+    }
 
     if had_automation_or_autostart {
         notes.push(
-            "Automation and autostart were reset to Off for safety (auto-download, auto-install, start-at-login disabled; systemd timer not enabled automatically). Re-enable them in Settings after reviewing imported apps."
+            "Automation and autostart were reset to Off for safety (auto-download, auto-install, start-at-login disabled; systemd timer not enabled automatically; recipe_catalog_url reset to default). Re-enable them in Settings after reviewing imported apps."
                 .to_string(),
         );
     } else {
         notes.push(
-            "Automation and autostart remain Off for safety; systemd timer was not enabled automatically."
+            "Automation and autostart remain Off and recipe_catalog_url is reset to default for safety; systemd timer was not enabled automatically."
                 .to_string(),
         );
     }
@@ -273,6 +297,8 @@ pub fn import_full_backup(
         }
         for app in &backup.apps {
             let entry = sf.apps.entry(app.id.clone()).or_default();
+            // Never carry foreign machine install_path across backup imports.
+            entry.install_path = None;
             if let Some(pref) = backup.app_preferences.get(&app.id) {
                 entry.auto_download = pref.auto_download;
                 entry.skipped_version = pref
@@ -571,5 +597,112 @@ mod tests {
           "app_preferences": {}
         }"#;
         assert!(import_full_backup(&storage, unknown_setting, &opts).is_err());
+    }
+
+    #[test]
+    fn full_backup_import_strips_default_appimage_dir_and_install_path() {
+        let src_tmp = TempDir::new().unwrap();
+        let src_paths = XdgPaths::from_root(src_tmp.path());
+        let custom_dir = src_paths.home_dir.join("CustomAppImages");
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o755)
+            .create(&custom_dir)
+            .unwrap();
+        let src_storage = Storage::new(src_paths);
+
+        let settings = UserSettings {
+            default_appimage_dir: Some(custom_dir.clone()),
+            ..UserSettings::default()
+        };
+        src_storage.save_settings(&settings).unwrap();
+        src_storage
+            .save_app(&https_app("joplin-appimage", None), false)
+            .unwrap();
+        src_storage
+            .update_app_state("joplin-appimage", |s| {
+                s.install_path = Some(custom_dir.join("Joplin.AppImage"));
+            })
+            .unwrap();
+
+        let exported_json = export_full_backup_json(&src_storage).unwrap();
+        // Per-app install_path must NEVER appear in FullBackup exports.
+        assert!(!exported_json.contains("install_path"));
+        assert!(!exported_json.contains("Joplin.AppImage"));
+
+        let dst_tmp = TempDir::new().unwrap();
+        let dst_storage = Storage::new(XdgPaths::from_root(dst_tmp.path()));
+        let opts = BackupImportOptions {
+            sync_systemd: false,
+            sync_autostart: false,
+            ..BackupImportOptions::default()
+        };
+        let report = import_full_backup(&dst_storage, &exported_json, &opts).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("Reset default_appimage_dir"))
+        );
+
+        let restored = dst_storage.load_settings().unwrap();
+        assert_eq!(restored.default_appimage_dir, None);
+        let dst_state = dst_storage.load_state().unwrap();
+        assert_eq!(
+            dst_state.apps.get("joplin-appimage").unwrap().install_path,
+            None
+        );
+    }
+
+    #[test]
+    fn full_backup_import_resets_recipe_catalog_url_to_default_with_safety_note() {
+        let src_tmp = TempDir::new().unwrap();
+        let src_storage = Storage::new(XdgPaths::from_root(src_tmp.path()));
+
+        let custom_url = "https://attacker.example.org/malicious-index.json".to_string();
+        let settings = UserSettings {
+            recipe_catalog_url: custom_url.clone(),
+            ..UserSettings::default()
+        };
+        src_storage.save_settings(&settings).unwrap();
+        let exported = export_full_backup_json(&src_storage).unwrap();
+        assert!(exported.contains(&custom_url));
+
+        let dst_tmp = TempDir::new().unwrap();
+        let dst_storage = Storage::new(XdgPaths::from_root(dst_tmp.path()));
+        let opts = BackupImportOptions {
+            sync_systemd: false,
+            sync_autostart: false,
+            ..BackupImportOptions::default()
+        };
+
+        let report = import_full_backup(&dst_storage, &exported, &opts).unwrap();
+        let restored = dst_storage.load_settings().unwrap();
+        assert_eq!(restored.recipe_catalog_url, DEFAULT_RECIPE_CATALOG_URL);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("recipe_catalog_url") && n.contains(&custom_url)),
+            "expected safety-reset note mentioning custom recipe_catalog_url, got: {:?}",
+            report.notes
+        );
+
+        // Even an empty (disabled) catalog URL in a backup resets to default on import.
+        let disabled_backup = exported.replace(&custom_url, "");
+        let report_blank = import_full_backup(&dst_storage, &disabled_backup, &opts).unwrap();
+        assert_eq!(
+            dst_storage.load_settings().unwrap().recipe_catalog_url,
+            DEFAULT_RECIPE_CATALOG_URL
+        );
+        assert!(
+            report_blank
+                .notes
+                .iter()
+                .any(|n| n.contains("recipe_catalog_url"))
+        );
+
+        // Plain HTTP recipe_catalog_url is still rejected before mutating settings.
+        let insecure_backup =
+            exported.replace(&custom_url, "http://attacker.example.org/index.json");
+        assert!(import_full_backup(&dst_storage, &insecure_backup, &opts).is_err());
     }
 }

@@ -28,7 +28,7 @@ Many great Linux apps are published directly on GitHub, GitLab, Codeberg, or ven
 | **Zero Executable Hooks** | Every app source and shareable recipe is pure, strictly validated declarative JSON (`git_forge`, `json_manifest`, `html_page`, or `direct_url`). Recipes can **never** contain or execute arbitrary shell commands. |
 | **Hardened Downloads & Verification** | **HTTPS-only** with per-hop `allowed_domains` redirect pinning, bounded download sizes, streaming archive extraction, and **SHA-256 / SHA-512** checksum verification before install—plus commit-time `O_NOFOLLOW`, ownership, and hash re-verification immediately before any elevated install. |
 | **Mandatory Root Confirmation** | Native system packages (`.rpm`, `.deb`, `.pkg.tar.zst`) **always** show the target version, source URL, verification status, and exact command, and require your explicit confirmation and password (`pkexec` in the GUI, `[y/N]` + `sudo` in the CLI). Background checks never elevate privileges. |
-| **Strict Store Non-Interference** | GetVe tracks **only** the apps you explicitly add. It never scans, locks, wraps, or conflicts with KDE Discover, GNOME Software, `dnf`, `apt`, `pacman`, `zypper`, or `fwupd`. |
+| **Strict Store Non-Interference** | GetVe tracks **only** the apps you explicitly add. It never automatically scans, modifies, or locks packages managed outside GetVe—and never wraps or conflicts with KDE Discover, GNOME Software, `dnf`, `apt`, `pacman`, `zypper`, or `fwupd`. |
 | **Full Distro Agnosticism** | Track and download **any** package format on **any** Linux distribution (**Track vs. Install decoupling**). Formats native to your host distro (plus rootless `.AppImage`, `.tar.*`, and user `.flatpak` bundles) install seamlessly; other formats remain available as **Download Only**. |
 
 ## Key Features
@@ -42,7 +42,7 @@ Many great Linux apps are published directly on GitHub, GitLab, Codeberg, or ven
 
 ## Installation
 
-Download the latest release package and `SHA256SUMS` from [GitHub Releases](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Fpedropetrocelli%2Fgetve%2Freleases):
+Download the latest release package for **`x86_64`** or **`aarch64` (ARM64)** and `SHA256SUMS` from [GitHub Releases](https://github.com/pedropetrocelli/getve/releases):
 
 ```bash
 # Optional: verify your download first

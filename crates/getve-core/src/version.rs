@@ -165,6 +165,119 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     LenientVersion::parse(na).cmp(&LenientVersion::parse(nb))
 }
 
+/// Compares two Debian version strings (`[epoch:]upstream_version[-debian_revision]`)
+/// following Debian Policy §5.6.12 (`dpkg --compare-versions`).
+///
+/// - Optional numeric `epoch:` prefix is compared first (default `0`).
+/// - Remaining string splits on the last `-` into `upstream` and `revision`.
+/// - Within each part, non-digit and digit runs alternate; `~` sorts before everything
+///   (including end-of-string), ASCII letters sort before punctuation, and digit runs
+///   are compared numerically without fixed-width integer overflow.
+pub fn compare_debian_versions(a: &str, b: &str) -> Ordering {
+    let (epoch_a, rest_a) = split_debian_epoch(a.trim());
+    let (epoch_b, rest_b) = split_debian_epoch(b.trim());
+
+    let epoch_ord = compare_numeric_str(epoch_a, epoch_b);
+    if epoch_ord != Ordering::Equal {
+        return epoch_ord;
+    }
+
+    let (up_a, rev_a) = split_debian_revision(rest_a);
+    let (up_b, rev_b) = split_debian_revision(rest_b);
+
+    let up_ord = compare_debian_part(up_a, up_b);
+    if up_ord != Ordering::Equal {
+        return up_ord;
+    }
+
+    compare_debian_part(rev_a, rev_b)
+}
+
+fn split_debian_epoch(s: &str) -> (&str, &str) {
+    if let Some((epoch, rest)) = s.split_once(':')
+        && !epoch.is_empty()
+        && epoch.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (epoch, rest);
+    }
+    ("0", s)
+}
+
+fn split_debian_revision(s: &str) -> (&str, &str) {
+    match s.rsplit_once('-') {
+        Some((up, rev)) => (up, rev),
+        None => (s, ""),
+    }
+}
+
+fn debian_char_order(b: Option<u8>) -> i32 {
+    match b {
+        Some(b'~') => -1,
+        None => 0,
+        Some(c) if c.is_ascii_alphabetic() => i32::from(c),
+        Some(c) => i32::from(c) + 256,
+    }
+}
+
+fn compare_numeric_str(a: &str, b: &str) -> Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn compare_debian_part(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ia = 0;
+    let mut ib = 0;
+
+    while ia < ab.len() || ib < bb.len() {
+        // 1. Compare leading non-digit runs character by character.
+        let mut na = ia;
+        while na < ab.len() && !ab[na].is_ascii_digit() {
+            na += 1;
+        }
+        let mut nb = ib;
+        while nb < bb.len() && !bb[nb].is_ascii_digit() {
+            nb += 1;
+        }
+
+        let sa = &ab[ia..na];
+        let sb = &bb[ib..nb];
+        let max_non_digit = sa.len().max(sb.len());
+        for k in 0..max_non_digit {
+            let oa = debian_char_order(sa.get(k).copied());
+            let ob = debian_char_order(sb.get(k).copied());
+            if oa != ob {
+                return oa.cmp(&ob);
+            }
+        }
+        ia = na;
+        ib = nb;
+
+        // 2. Compare leading ASCII digit runs numerically (empty run = 0).
+        let mut da = ia;
+        while da < ab.len() && ab[da].is_ascii_digit() {
+            da += 1;
+        }
+        let mut db = ib;
+        while db < bb.len() && bb[db].is_ascii_digit() {
+            db += 1;
+        }
+
+        let num_a = std::str::from_utf8(&ab[ia..da]).unwrap_or("");
+        let num_b = std::str::from_utf8(&bb[ib..db]).unwrap_or("");
+        let num_ord = compare_numeric_str(num_a, num_b);
+        if num_ord != Ordering::Equal {
+            return num_ord;
+        }
+        ia = da;
+        ib = db;
+    }
+
+    Ordering::Equal
+}
+
 /// Normalizes a native package manager version string (e.g. `1:2.3.4-1` from dpkg
 /// or `2.3.4-1` from pacman) against an upstream version string so distro packaging
 /// epochs and revisions do not cause false update alerts.
@@ -260,5 +373,47 @@ mod tests {
 
         sort_candidates(&mut versions, SortBy::LexicographicalDesc, |v| v);
         assert_eq!(versions, vec!["1.3.0", "1.2.0", "1.10.0"]);
+    }
+
+    #[test]
+    fn compares_debian_versions_with_epochs_revisions_and_tildes() {
+        assert_eq!(
+            compare_debian_versions("1:1.0.0-1", "2.9.9-1"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_debian_versions("1.2.10-1", "1.2.2-1"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_debian_versions("1.2.3-2", "1.2.3-1"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_debian_versions("1.2.3-10", "1.2.3-2"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_debian_versions("1.2.3-1ubuntu2", "1.2.3-1ubuntu1"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_debian_versions("1.0~rc1-1", "1.0-1"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_debian_versions("1.0~beta2", "1.0~rc1"),
+            Ordering::Less
+        );
+        assert_eq!(compare_debian_versions("1.0~", "1.0"), Ordering::Less);
+        assert_eq!(
+            compare_debian_versions("1.0+git20260102", "1.0+git20260101"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_debian_versions("1.0+dfsg1", "1.0"),
+            Ordering::Greater
+        );
+        assert_eq!(compare_debian_versions("0:1.2.3", "1.2.3"), Ordering::Equal);
     }
 }

@@ -33,31 +33,44 @@ pub use backup::{
     import_full_backup,
 };
 pub use catalog::{
-    CATALOG_SCHEMA_VERSION, CatalogFilter, CatalogRecipeEntry, RecipeCatalogIndex,
-    catalog_categories, filter_catalog_recipes, parse_catalog_json,
+    CATALOG_SCHEMA_VERSION, CatalogFilter, CatalogRecipeEntry, RecipeCatalogIndex, ScanFilter,
+    catalog_categories, detect_existing_known_appimage, filter_catalog_recipes,
+    filter_scanned_apps, match_scanned_apps_with_catalog, parse_catalog_json,
+    validate_known_appimage_path,
 };
 pub use config::{
     AppBundle, AppConfig, CURRENT_SCHEMA_VERSION, ChecksumType, DiscoveryConfig, ExportOptions,
     ForgeKind, PackageConfig, PackageFormat, RESERVED_APP_IDS, SortBy, SourceType,
-    VerificationConfig, is_reserved_id,
+    VerificationConfig, infer_source_type_from_url, is_reserved_id,
 };
 pub use error::{GetVeError, Result};
 pub use host::{
-    HostCapabilities, InstallCapability, NativePackageManager, TRUSTED_BIN_DIRS,
-    resolve_trusted_binary,
+    HostCapabilities, InstallCapability, MAX_SIBLING_VERSION_FILE_BYTES, NativePackageManager,
+    ScannedApp, TRUSTED_BIN_DIRS, detect_appimage_version, extract_appimage_version_from_path,
+    read_desktop_appimage_version, read_embedded_appimage_version, read_sibling_version_file,
+    resolve_trusted_binary, validate_detected_version,
 };
 pub use http::{MAX_ARTIFACT_BYTES, MAX_CHECKSUM_BYTES, MAX_HTML_OR_JSON_BYTES, PinnedHttpClient};
-pub use icons::{IconSearchDirs, resolve_app_icon, resolve_app_icon_in};
+pub use icons::{
+    IconSearchDirs, resolve_app_icon, resolve_app_icon_candidates, resolve_app_icon_candidates_in,
+    resolve_app_icon_candidates_in_with_install_path,
+    resolve_app_icon_candidates_with_install_path, resolve_app_icon_in,
+};
 pub use installer::{
     DownloadArtifact, ElevationMethod, InstallOutcome, InstallPlan, MAX_DECOMPRESSED_TAR_BYTES,
-    MAX_RESTORE_POINTS_PER_APP, RollbackOutcome, flatpak_install_args, sanitize_backup_version,
-    validate_restore_point_path, validate_safe_download_dir,
+    MAX_RESTORE_POINTS_PER_APP, RollbackOutcome, build_install_plan_with_paths, expand_tilde_path,
+    flatpak_install_args, is_appimage_path, resolve_appimage_target_path, sanitize_backup_version,
+    validate_restore_point_path, validate_safe_download_dir, validate_safe_user_dir,
+    validate_safe_user_install_path,
 };
 pub use notify::{
     DbusNotifier, DesktopNotification, NotificationOutcome, Notifier, UpdateNotice,
     UpdateNoticeState, build_update_notification, escape_markup,
 };
-pub use presets::GitForgeAssetPreset;
+pub use presets::{
+    GitForgeAssetPreset, asset_has_foreign_platform_or_arch, asset_matches_format_extension,
+    default_asset_regex_for_format,
+};
 pub use providers::{DiscoveryResult, ExpectedChecksum, MAX_RELEASE_NOTES_BYTES, ReleaseCandidate};
 pub use service::{
     AppAutomationAction, AppAutomationResult, AppStatus, AppSummary, AutomationExecutionContext,
@@ -67,7 +80,7 @@ pub use service::{
 pub use settings::{
     AutoDownloadMode, AutoInstallDecision, AutoInstallMode, CheckInterval,
     DEFAULT_RECIPE_CATALOG_URL, DashboardGroupBy, DashboardSortOrder, ThemePreference,
-    UserSettings, validate_catalog_url,
+    UserSettings, validate_catalog_url, validate_default_appimage_dir,
 };
 pub use storage::{AppState, RestorePoint, StateFile, Storage, XdgPaths};
 pub use systemd::{

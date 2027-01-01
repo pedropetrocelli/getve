@@ -1,5 +1,7 @@
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use getve_core::{AppStatus, AppSummary};
 use ksni::TrayMethods;
@@ -9,6 +11,9 @@ use zbus::zvariant::OwnedValue;
 
 const TRAY_ICON_SIZE: usize = 64;
 const SUPERSAMPLE: usize = 4;
+
+/// Polling cadence while waiting for a desktop `StatusNotifierWatcher` host during startup.
+pub const TRAY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 // Canonical GetVe mark geometry (design.md Sections 1 & 8, 128×128 viewBox).
 const VIEWBOX_SIZE: f32 = 128.0;
@@ -114,6 +119,7 @@ pub enum TrayAction {
 pub enum TrayEnableOutcome {
     Active,
     AlreadyActive,
+    Cancelled,
     Unavailable(String),
 }
 
@@ -228,14 +234,62 @@ impl TrayController {
         let tray = GetVeTray { status, icon, tx };
         match tray.spawn().await {
             Ok(handle) => {
-                *self.handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(handle));
-                self.active.store(true, Ordering::SeqCst);
+                let duplicate = {
+                    let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_some() {
+                        Some(handle)
+                    } else {
+                        *guard = Some(Arc::new(handle));
+                        self.active.store(true, Ordering::SeqCst);
+                        None
+                    }
+                };
+                if let Some(extra) = duplicate {
+                    extra.shutdown().await;
+                    return TrayEnableOutcome::AlreadyActive;
+                }
                 TrayEnableOutcome::Active
             }
             Err(err) => TrayEnableOutcome::Unavailable(format!(
                 "Failed to register system tray icon ({err}). Closing the window will exit GetVe normally."
             )),
         }
+    }
+
+    /// Attempts to register the system tray icon, polling until a `StatusNotifierWatcher`
+    /// host becomes available (e.g. during KDE Plasma login), `should_continue` becomes
+    /// `false`, or `timeout` elapses.
+    ///
+    /// Must be awaited inside a Tokio runtime with its time driver enabled.
+    pub async fn enable_with_retry(
+        &self,
+        tx: UnboundedSender<TrayAction>,
+        timeout: Duration,
+        retry_interval: Duration,
+        timeout_message: &str,
+        should_continue: &AtomicBool,
+    ) -> TrayEnableOutcome {
+        if !should_continue.load(Ordering::SeqCst) {
+            return TrayEnableOutcome::Cancelled;
+        }
+        if self.is_active() {
+            return TrayEnableOutcome::AlreadyActive;
+        }
+        let outcome = retry_tray_enable(
+            timeout,
+            retry_interval,
+            timeout_message,
+            || should_continue.load(Ordering::SeqCst),
+            || self.enable(tx.clone()),
+        )
+        .await;
+        if !should_continue.load(Ordering::SeqCst) {
+            if self.is_active() {
+                self.disable().await;
+            }
+            return TrayEnableOutcome::Cancelled;
+        }
+        outcome
     }
 
     pub async fn update_status(&self, status: TrayStatus) {
@@ -276,6 +330,68 @@ impl TrayController {
         if let Some(h) = handle {
             h.shutdown().await;
         }
+    }
+}
+
+/// Retries `attempt` until the system tray becomes active, `should_continue` returns
+/// `false`, or `timeout` elapses.
+///
+/// Must be awaited inside a Tokio runtime with its time driver enabled.
+pub async fn retry_tray_enable<F, Fut, C>(
+    timeout: Duration,
+    retry_interval: Duration,
+    timeout_message: &str,
+    mut should_continue: C,
+    mut attempt: F,
+) -> TrayEnableOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = TrayEnableOutcome>,
+    C: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_unavailable: Option<String> = None;
+
+    loop {
+        if !should_continue() {
+            return TrayEnableOutcome::Cancelled;
+        }
+        match tokio::time::timeout_at(deadline, attempt()).await {
+            Ok(outcome @ (TrayEnableOutcome::Active | TrayEnableOutcome::AlreadyActive)) => {
+                if !should_continue() {
+                    return TrayEnableOutcome::Cancelled;
+                }
+                return outcome;
+            }
+            Ok(TrayEnableOutcome::Cancelled) => {
+                return TrayEnableOutcome::Cancelled;
+            }
+            Ok(TrayEnableOutcome::Unavailable(reason)) => {
+                last_unavailable = Some(reason);
+            }
+            Err(_) => {
+                if !should_continue() {
+                    return TrayEnableOutcome::Cancelled;
+                }
+                return TrayEnableOutcome::Unavailable(
+                    last_unavailable.unwrap_or_else(|| timeout_message.to_string()),
+                );
+            }
+        }
+
+        if !should_continue() {
+            return TrayEnableOutcome::Cancelled;
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return TrayEnableOutcome::Unavailable(
+                last_unavailable.unwrap_or_else(|| timeout_message.to_string()),
+            );
+        }
+
+        let sleep_for = retry_interval.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_for).await;
     }
 }
 
@@ -445,6 +561,7 @@ mod tests {
             last_error: last_error.map(str::to_string),
             last_updated_at: None,
             icon_path: None,
+            icon_candidates: Vec::new(),
             auto_download: false,
             latest_release_notes: None,
             skipped_version: None,
@@ -626,5 +743,76 @@ mod tests {
                 "unexpected gap color between arrowhead and V for {status:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn retry_tray_enable_recovers_after_delayed_watcher() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = retry_tray_enable(
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            "timed out",
+            || true,
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if n < 3 {
+                        TrayEnableOutcome::Unavailable("watcher starting".to_string())
+                    } else {
+                        TrayEnableOutcome::Active
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(outcome, TrayEnableOutcome::Active);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_tray_enable_respects_timeout_on_stalled_dbus() {
+        let outcome = retry_tray_enable(
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+            "timed out waiting for watcher",
+            || true,
+            std::future::pending::<TrayEnableOutcome>,
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            TrayEnableOutcome::Unavailable("timed out waiting for watcher".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_tray_enable_aborts_when_cancelled_mid_startup() {
+        let keep_enabled = Arc::new(AtomicBool::new(true));
+        let keep_for_attempt = Arc::clone(&keep_enabled);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        let outcome = retry_tray_enable(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            "timed out",
+            || keep_enabled.load(Ordering::SeqCst),
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                let flag = Arc::clone(&keep_for_attempt);
+                async move {
+                    if n == 2 {
+                        // Simulate user disabling "Keep running in the tray" during startup window.
+                        flag.store(false, Ordering::SeqCst);
+                    }
+                    TrayEnableOutcome::Unavailable("watcher starting".to_string())
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(outcome, TrayEnableOutcome::Cancelled);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }
